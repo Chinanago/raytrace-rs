@@ -12,7 +12,7 @@
 
 > **ベータ版（0.13.0）です。** ベータの間は後方互換性がなく、コマンド・JSONの形式・保存ファイルを予告なく変えることがあります。変更点は[変更履歴](CHANGELOG.md)にあります。
 
-[最新版をダウンロード](https://github.com/Chinanago/raytrace-rs/releases/latest) · [AIから使う](docs/AI.md) · [操作ガイド](docs/GUIDE.md) · [機能と対応範囲](docs/FEATURES.md) · [変更履歴](CHANGELOG.md)
+[最新版をダウンロード](https://github.com/Chinanago/raytrace-rs/releases/latest) · [AIから使う](docs/AI.md) · [操作ガイド](docs/GUIDE.md) · [機能と対応範囲](docs/FEATURES.md) · [グランドデザイン](docs/DESIGN.md) · [機能マップ](docs/CAPABILITIES.md) · [変更履歴](CHANGELOG.md)
 
 ## インストール
 
@@ -49,7 +49,7 @@ irm https://raw.githubusercontent.com/Chinanago/raytrace-rs/main/install.ps1 | i
 curl -L https://github.com/Chinanago/raytrace-rs/releases/latest/download/raytrace-rs-linux-x64.tar.gz | tar xz
 ```
 
-Rustがあれば、どのOSでも `cargo install --git https://github.com/Chinanago/raytrace-rs --locked raytrace-cli` でCLIを入れられます。
+Rustがあれば、どのOSでも `cargo install --git https://github.com/Chinanago/raytrace-rs --locked raytrace-cli` でCLIを入れられます。更新・アンインストール手順は[AIから使う（インストール）](docs/AI.md#インストール)にあります。
 
 ## GUIで使う
 
@@ -92,7 +92,7 @@ Claude Code・Claude Desktop・Codexから、日本語で頼むだけで光学�
 examples/integrator_rod.json を開いて追跡し、スクリーンの半値幅と光量収支を教えて
 ```
 
-MCPサーバーの仕様は[操作ガイド](docs/GUIDE.md#aiエージェントmcp)に、このリポジトリを開発するエージェント向けの手順は [AGENTS.md](https://github.com/Chinanago/raytrace-rs/blob/main/AGENTS.md) にあります。
+MCPサーバーの仕様は[操作ガイド](docs/GUIDE.md#aiエージェントmcp)に、このリポジトリを開発するエージェント向けの手順は [AGENTS.md](AGENTS.md) にあります。
 
 ## まだできないこと
 

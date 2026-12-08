@@ -127,9 +127,10 @@ $skill-installer で Chinanago/raytrace-rs の skills/raytrace-rs をインス�
 
 ## 最初に試す頼み方
 
-AIにそのまま日本語で頼めます。サンプルを使うときは、インストールで表示された場所（`~/.local/share/raytrace-rs/examples/`、Windowsはインストール先の `examples\`）の絶対パスを添えてください。
+AIにそのまま日本語で頼めます。サンプルを使うときは、インストールで表示された場所（macOS・Linux は `~/.local/share/raytrace-rs/examples/`、Windows は `%LOCALAPPDATA%\Programs\raytrace-rs\examples\`）の絶対パスを添えてください。
 
-- 「`examples/integrator_rod.json` を開いて追跡し、スクリーンの半値幅と光量収支を教えて」
+- 「`/絶対パス/examples/integrator_rod.json` を開いて追跡し、スクリーンの半値幅と光量収支を教えて」
+- 「新規の光学系を作って、光源・長さ30 mmのロッド・スクリーンを配置して追跡して」（`.mcpb` などサンプルが手元にない環境でもすぐ試せます）
 - 「このZMXを読み込んで計算できるか確認して」（ファイルの場所を伝えます）
 - 「ロッドの長さを20〜40 mmで走査して受光率を比べて」
 - 「レンズを1 mm光軸方向にずらして、スクリーンの分布がどう変わるか見て。気に入らなければ元に戻して」
@@ -143,7 +144,7 @@ AIにそのまま日本語で頼めます。サンプルを使うときは、イ
 - 保存先を相対パスで書くと、MCPサーバーを起動した場所が基準になります。Claude Codeは起動したフォルダー、Claude Desktopは決まっていません。**保存先は `~/Documents/raytrace/` のように絶対パスで頼む**のが確実です。
 - 計算記録・走査・スクリーン画像（PNG・CSV）は、頼んだ場所に書き込まれます。AIが使うファイルの読み書きは、あなたの権限で行われます。
 - エラー文は日本語です。そのままAIに見せれば、原因を説明して直してくれます。
-- 設定やキャッシュは、macOSは `~/Library/Application Support/Raytrace`、Windowsは `%LOCALAPPDATA%\Raytrace` にあります。
+- 設定やキャッシュは、macOSは `~/Library/Application Support/Raytrace`、Windowsは `%LOCALAPPDATA%\Raytrace`、Linuxは `$XDG_DATA_HOME/raytrace`（未設定なら `~/.local/share/raytrace`）にあります。`RAYTRACE_DATA_DIR` で保存先を変更できます。
 
 ## うまくいかないとき
 

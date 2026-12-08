@@ -6,7 +6,7 @@
 
 ## ソースからビルドして起動
 
-WindowsとRust 1.95以降（Cargo）が必要です。初回ビルド時に依存ライブラリを取得します。
+Rust 1.95以降（Cargo）が必要です（GUIはWindows・macOS、CLIはWindows・macOS・Linuxでビルド可能）。初回ビルド時に依存ライブラリを取得します。
 
 ```powershell
 cargo build --release --locked --workspace --bins
@@ -30,7 +30,7 @@ GUIは egui / eframe 0.37.0、ファイル選択は rfd 0.17.2 を使います�
 
 全クレートはedition 2024です。`rust-version` は依存するegui / eframeの最低要件に合わせて1.95に設定し、CIも1.95.0で検証します。wgpu 30.0.1の要件は1.87、rfd 0.17.2には最低Rust版の指定がありません。
 
-workspaceのlintで `unsafe_code` をdeny、`unused_qualifications`・Clippyの `dbg_macro`・`todo` をwarnにします。`unwrap_used`・`expect_used`・`panic` はdenyで、製品コードでは使えません（テストは `clippy.toml`、`tests/`・`examples/` は先頭の `#![allow]` で許可）。全クレートがこの設定を継承します。unsafeを許可するのは `raytrace-core/src/packet.rs` のAVX2カーネルだけです。各unsafeブロックには、実行時のCPU機能検出・配列範囲・非整列アクセスなどの成立条件を `// SAFETY:` に記載します。
+workspaceのlintで `unsafe_code` をdeny、`unused_qualifications`・Clippyの `dbg_macro`・`todo` をwarnにします。`unwrap_used`・`expect_used`・`panic`・`unreachable` はdenyで、製品コードでは使えません（assert系マクロは `cargo xtask no-panic` で構文検査。テストは `clippy.toml`、`tests/`・`examples/` は先頭の `#![allow]` で許可）。全クレートがこの設定を継承します。unsafeを許可するのは `raytrace-core/src/packet.rs` のAVX2カーネルだけです。各unsafeブロックには、実行時のCPU機能検出・配列範囲・非整列アクセスなどの成立条件を `// SAFETY:` に記載します。
 
 依存関係は `cargo deny check` で検査できます。GUIを含む全workspaceの検査には次を使います。RustSecの脆弱性はエラー、保守停止・yank・重複バージョンは警告にします。許可ライセンスとフォントに限る例外は `deny.toml` に記載します。
 
@@ -338,7 +338,7 @@ uv run --no-project --with fonttools python scripts/subset_fonts.py SOURCE_DIR
 灰色パネルではorange-800を使います。淡い通知背景に色付き文字を追加する際は、
 使用する組合せをテストに追加してください。
 
-フォーカスは黄色の外周と黒の内周の二重リングです。egui 0.31の描画終了時に
+フォーカスは黄色の外周と黒の内周の二重リングです。egui 0.37の描画終了時に
 フォーカス中のウィジェットへ重ねて描きます。マウス操作で得たフォーカスにも表示し、
 スクロールで一部が隠れた項目では見えている操作領域を囲みます。
 OS標準ダイアログのフォーカス表示は対象外です。
@@ -346,7 +346,7 @@ OS標準ダイアログのフォーカス表示は対象外です。
 デジタル庁デザインシステムウェブサイト https://design.digital.go.jp/dads/ のコンテンツを加工して作成
 
 raytrace-rsはデジタル庁と提携しておらず、デジタル庁の公式製品ではありません。
-トークンのMITライセンスとNotoのSIL OFL 1.1はWindows配布物の
+トークンのMITライセンスとNotoのSIL OFL 1.1はWindows・macOS配布物の
 `THIRD_PARTY_LICENSES.txt` に収録します。
 
 ## panicの防止とパーサのファジング

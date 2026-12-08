@@ -21,8 +21,8 @@ Zemax OpticStudio の機能分野ごとの対応状況と、結像系・照明�
 
 | 段階 | 範囲 |
 |---|---|
-| 現在 | 逐次・非逐次の幾何光線追跡、ZMX・AGF・STEPの取り込み、組立、スクリーンの光量分布、走査・収束確認 |
-| 次 | 骨組みの再建（[13章](#13-移行計画)）、逐次系の標準解析（スポット図、光線収差図、波面・OPD）、解析の登録制、文書の木構造化、Webブラウザで動く版（WASM） |
+| 現在 | 逐次・非逐次の幾何光線追跡、ZMX・AGF・STEPの取り込み、部品と配置の設計文書、登録制の解析（光量収支・スクリーン分布）、MCP・GUI接続、走査・収束確認 |
+| 次 | 骨組みの再建の仕上げ（[13章](#13-移行計画)：Webブラウザで動く版 WASM）、逐次系の標準解析（スポット図、光線収差図、波面・OPD）、部品の入れ子 |
 | その先 | 最適化（変数・評価関数）、公差解析、MTF・PSF（回折計算）、偏光 |
 
 ## 2. 品質特性
@@ -125,7 +125,9 @@ L0  基礎             数学・幾何・サンプリング
 
 ### 部品と配置の木
 
-文書は **部品（component）と配置（occurrence）の木** です。単体のZMXも「部品が1つの文書」として同じ形で表します。
+文書は **部品（Part）と配置（Occurrence）の木** です。単体のZMXも「部品が1つの文書」として同じ形で表します。
+
+次の図は将来像（入れ子・解析定義の保存まで含む目標構造）です。現行の保存形式 `raytrace-design-v1`（`schemas/design.schema.json`）では `format / name / next_id / mode / reference_plane / settings / conditions / parts / occurrences` の平坦な構造を採っています（下の「文書の規則」参照）。
 
 ```
 Design（文書）
@@ -170,7 +172,7 @@ Design（文書）
 
 ## 6. 現状との差
 
-| 目指す姿 | 現状（v0.11系） |
+| 目指す姿 | 現状（v0.13系） |
 |---|---|
 | 文書が唯一の正（P1） | 段階2で実現済み。文書は `Design` だけで、`Scene` は展開結果（`Compiled`）という派生物。GUIは文書を持たず、セッションの版が変わるたびに展開し直す（段階4）。残る差：計算記録が文書全体を含む |
 | 部品と配置の木 | 段階2で実現済み。単体のZMX・JSONも1部品の文書で、恒等配置の単体系はそのまま追跡する。残る差：部品の入れ子と解析の定義（`analyses`）の保存は未実装で、ルート直下の配置だけを扱う。GUIの単体系と組立の編集画面は別のまま |
@@ -203,7 +205,7 @@ Design（文書）
 
 | 項目 | 規則 |
 |---|---|
-| ID | `<領域>.<動作>` の小文字ドット区切り（`doc.open`、`component.move`、`analysis.trace`） |
+| ID | `<領域>.<動作>` の小文字ドット区切り（`doc.open`、`doc.set`、`analysis.trace`） |
 | 契約 | 入力と出力のJSONスキーマを必ず持つ。未知のフィールドは拒否 |
 | 種類 | 文書を変える「変更」と、変えない「問い合わせ」に分ける |
 | 変更 | 既定で取り消し可能。成功するまで文書を変えない。`expected_revision` を付ければ、GUIとエージェントが同時に編集しても古い版への上書きを拒否できる |
@@ -222,7 +224,7 @@ Design（文書）
 | `doc` | `new`（空の組立、または `design` を指定して新しい文書を始める）、`open`（ZMX・設計JSON・光学系JSONを開いてセッションの文書にする）、`save`、`get`（文書を返す）、`inspect`（互換性レポート）、`export_zmx` | 変更・問い合わせ |
 | `doc` | `set`（文書の1か所を書き換える）、`replace`（文書全体を置き換える） | 変更 |
 | `component` | `add`（ファイルの取り込み、ロッド、スクリーン）、`remove`、`duplicate` | 変更 |
-| `analysis` | `trace` | 問い合わせ（長い計算） |
+| `analysis` | `trace`（追跡）、`budget`・`screen`（段階6で追加した登録制解析） | 問い合わせ（`trace` は長い計算） |
 | `study` | `scan`、`resume`、`convergence`、`open` | 長い計算・問い合わせ |
 | `run` | `open`、`replay`、`save`、`export_screen` | 問い合わせ・長い計算 |
 | `session` | `undo`、`redo`、`status`、`log`（変更の記録） | 変更・問い合わせ |
@@ -299,10 +301,6 @@ Analysis { id, 設定のスキーマ, 結果のスキーマ, run(CompiledScene, 
 | 最初の解析 | `analysis.budget`（光量収支の割合、収支誤差、未解決分）、`analysis.screen`（スクリーンの画素寸法・ピーク・X/Y断面と半値幅・ROIの積分。断面位置とROIは設定で指定）。互換性レポートは文書の解析なので `doc.inspect` のまま |
 | GUI | スクリーンの断面・半値幅・ROIは `analysis.screen` の結果を描く。色付けや補間など表示だけの処理はGUIに残す |
 
-### 落ちない規則の機械的な検査（段階6で確定）
-
-製品コードでの `unwrap`・`expect`・`panic!` は、workspaceのClippy lint（`unwrap_used`・`expect_used`・`panic` を deny、テストでは許可）で禁止する。既存の箇所はエラーを返す形に直す。型の上で起こりえない場合に限り、理由を書いた `#[allow]` を個別に付けてよい。テスト（`#[cfg(test)]`・`#[test]`）は `clippy.toml` の `allow-*-in-tests` で、結合テスト（`tests/`）とexamplesはファイル先頭の `#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]` で許可する。不変条件が破れたときの `raytrace_core::Error::Internal`（コード `internal`）を用意し、`trace`・`trace_controlled` は `Result` を返す。
-
 ## 10. 入出力と形式
 
 | 対象 | 方針 |
@@ -330,7 +328,7 @@ Analysis { id, 設定のスキーマ, 結果のスキーマ, run(CompiledScene, 
 | セッション | 単独起動ではサーバーのプロセスごとにセッションを1つ持ち、`mcp --connect 接続ファイル` では起動中のGUIのセッションを使う。エージェントは開いた文書を続けて編集・計算できる。輸送によってコマンドの実装や入出力を変えない |
 | ツール | コマンドごとのツールにはしない。設計文書のスキーマ（数十KB）が多くのツール定義に埋め込まれ、エージェントの文脈を圧迫するため。ツールは `list_commands`（ID・種類・要約の一覧）、`describe_command`（1つのコマンドの入出力スキーマ）、`execute`（`command` と `params` で1つのコマンドを実行）、`batch`（複数のコマンドを順に実行し、最初の失敗で止める）の4つ。コマンドを足すと自動でMCPからも使える |
 | 結果 | 成功時はCLIと同じ応答（`ok`・`command`・`revision`・`result`）を構造化内容とテキストの両方で返す。コマンドの失敗はツールの結果として `isError: true` と `error.code`・`error.message` を返し、JSON-RPCのエラーはプロトコルの誤りだけに使う |
-| 進捗と中止 | 長い計算は作業スレッドで実行し、入力の読み取りは止めない。依頼に `progressToken` があれば走査の進捗を `notifications/progress` で送る。`notifications/cancelled` を受けたら制御オブジェクトで計算を中止する |
+| 進捗と中止 | 長い計算は作業スレッドで実行し、入力の読み取りは止めない。依頼に `progressToken` があれば、走査の完了ケース数および単独追跡の処理光線数（約250 msごと）を `notifications/progress` で送る。`notifications/cancelled` を受けたら制御オブジェクトで計算を中止する |
 | ファイル | MCPサーバーはCLIと同じく、起動した利用者の権限でファイルを読み書きする。読み書きできるフォルダーを限定する仕組みは後の段階で検討する |
 | 実装の細目 | 段階5で実装済み（`crates/raytrace-mcp`）。`initialize` の前のリクエストも受け付ける（寛容）。JSON-RPCのバッチ（配列）は拒否する（`-32600`）。1行は64 MiBまで。`list_commands`・`describe_command`・`ping`・`notifications/cancelled` は読み取りの側で即座に答え、`execute`・`batch` は作業スレッドの待ち行列に入れて順に実行する。中止は呼び出しごとの `TraceControl.cancel` を立てる（始まっていない呼び出しは実行せず `cancelled` で答える。通知を受けた呼び出しにも結果は返す）。進捗は走査が終えたケース数、単独の追跡が処理した光線数（250 msごとに取得）で、`batch` では「実行中の要求の番号＋その進み具合」に対する要求数として単調に増やす。`outputSchema` は 2025-06-18 のときだけ付ける。標準入力が閉じたら、受け取った呼び出しを終えて終了コード0で終わる。作業スレッドの異常（パニック）は、その呼び出しの `internal` エラーにとどめ、サーバーは続ける |
 
@@ -345,6 +343,10 @@ Analysis { id, 設定のスキーマ, 結果のスキーマ, run(CompiledScene, 
 | 他ソフトとの照合 | OpticStudio との照合（継続課題）を、条件と許容差つきで記録する |
 | 堅牢性 | 不正な入力・壊れたファイルでも落ちないことの回帰テスト。`fuzz/` のZMX・AGF・STEPターゲットをAddressSanitizer付きで各30秒CI実行（[手順](../fuzz/README.md)）。有限時間の検査は無欠陥の証明ではない |
 | CIの関門 | 整形、Clippy、層の検査、スキーマの鮮度、公開物チェック、全テスト、配布物の動作確認 |
+
+### 落ちない規則の機械的な検査（段階6bで確定）
+
+製品コードでの `unwrap`・`expect`・`panic!`・`unreachable!` は、workspaceのClippy lint（`unwrap_used`・`expect_used`・`panic`・`unreachable` を deny、テストでは許可）で禁止し、assert系マクロ（debug版を含む）は `cargo xtask no-panic` の構文解析で拒否する。既存の箇所はエラーを返す形に直す。型の上で起こりえない場合に限り、理由を書いた `#[allow]` を個別に付けてよい。テスト（`#[cfg(test)]`・`#[test]`）は `clippy.toml` の `allow-*-in-tests` で、結合テスト（`tests/`）とexamplesはファイル先頭の `#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]` で許可する。不変条件が破れたときの `raytrace_core::Error::Internal`（コード `internal`）を用意し、`trace`・`trace_controlled` は `Result` を返す。
 
 ## 13. 移行計画
 
@@ -397,7 +399,7 @@ Analysis { id, 設定のスキーマ, 結果のスキーマ, run(CompiledScene, 
 | 用語 | 意味 |
 |---|---|
 | 文書（設計文書） | 光学系の唯一の正。部品・配置・環境・解析の定義・出所を持つ |
-| 部品（component） | 局所座標で定義された光学系の単位。レンズ、光源、検出器、ロッドなど |
+| 部品（Part） | 局所座標で定義された光学系の単位。レンズ、光源、検出器、ロッドなど |
 | 配置（occurrence） | 部品の参照と剛体変換。同じ部品を複数配置できる |
 | 展開（compile） | 文書を全体座標の面の一覧（`CompiledScene`）に変換する純粋な処理 |
 | コマンド | セッションに対する名前付きの操作。入出力のスキーマを持つ |
