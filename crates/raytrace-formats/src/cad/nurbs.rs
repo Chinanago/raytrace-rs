@@ -64,12 +64,46 @@ impl Basis {
         v.dedup();
         v
     }
-    fn values_at_span(&self, span: usize, degree: usize, t: f64) -> [f64; 17] {
+    fn values_and_lower_at_span(&self, span: usize, t: f64) -> ([f64; 17], [f64; 17]) {
+        let mut values = [0.; 17];
+        let mut lower = [0.; 17];
+        let mut left = [0.; 17];
+        let mut right = [0.; 17];
+        values[0] = 1.;
+        if self.degree == 1 {
+            lower = values;
+        }
+        for j in 1..=self.degree {
+            left[j] = t - self.knots[span + 1 - j];
+            right[j] = self.knots[span + j] - t;
+            let mut saved = 0.;
+            for r in 0..j {
+                let denominator = right[r + 1] + left[j - r];
+                let temp = if denominator > 0. {
+                    values[r] / denominator
+                } else {
+                    0.
+                };
+                values[r] = saved + right[r + 1] * temp;
+                saved = left[j - r] * temp;
+            }
+            values[j] = saved;
+            if j + 1 == self.degree {
+                lower = values;
+            }
+        }
+        (values, lower)
+    }
+    pub fn evaluate_values(&self, t: f64) -> (usize, [f64; 17]) {
+        let [a, b] = self.range();
+        let t = t.clamp(a, b);
+        let span = (self.knots.partition_point(|&x| x <= t).saturating_sub(1))
+            .clamp(self.degree, self.count - 1);
         let mut values = [0.; 17];
         let mut left = [0.; 17];
         let mut right = [0.; 17];
         values[0] = 1.;
-        for j in 1..=degree {
+        for j in 1..=self.degree {
             left[j] = t - self.knots[span + 1 - j];
             right[j] = self.knots[span + j] - t;
             let mut saved = 0.;
@@ -85,15 +119,14 @@ impl Basis {
             }
             values[j] = saved;
         }
-        values
+        (span - self.degree, values)
     }
     pub fn evaluate(&self, t: f64) -> (usize, [f64; 17], [f64; 17]) {
         let [a, b] = self.range();
         let t = t.clamp(a, b);
         let span = (self.knots.partition_point(|&x| x <= t).saturating_sub(1))
             .clamp(self.degree, self.count - 1);
-        let values = self.values_at_span(span, self.degree, t);
-        let lower = self.values_at_span(span, self.degree - 1, t);
+        let (values, lower) = self.values_and_lower_at_span(span, t);
         let mut derivative = [0.; 17];
         for (j, d) in derivative.iter_mut().enumerate().take(self.degree + 1) {
             let i = span - self.degree + j;
@@ -172,6 +205,21 @@ impl Surface {
             ));
         }
         Ok(())
+    }
+    pub fn evaluate_point(&self, uv: [f64; 2]) -> V3 {
+        let (i0, u) = self.u.evaluate_values(uv[0]);
+        let (j0, v) = self.v.evaluate_values(uv[1]);
+        let (mut p, mut w) = (V3::default(), 0.);
+        for (i, &ui) in u.iter().enumerate().take(self.u.degree + 1) {
+            let row_offset = (i0 + i) * self.v.count + j0;
+            for (j, &vj) in v.iter().enumerate().take(self.v.degree + 1) {
+                let k = row_offset + j;
+                let n = ui * vj * self.weights[k];
+                p = p + self.points[k] * n;
+                w += n;
+            }
+        }
+        p / w
     }
     pub fn evaluate(&self, uv: [f64; 2]) -> (V3, V3, V3) {
         let (i0, u, du) = self.u.evaluate(uv[0]);

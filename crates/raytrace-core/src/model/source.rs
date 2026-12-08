@@ -1,7 +1,7 @@
 use super::{Aperture, PreparedScene, Sampling};
 use crate::Result;
 use crate::math::{Frame, Pose, V3};
-use crate::sampling::{Sobol, SuperGaussian, gaussian_quantile, uniform};
+use crate::sampling::{Sobol, SuperGaussian, TruncatedGaussian, uniform};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
@@ -132,9 +132,10 @@ pub struct Ray {
 
 impl Ray {
     fn validate_geometry(&mut self, scene: &PreparedScene) -> Result<()> {
+        let norm = self.direction.norm();
         if !self.position_mm.finite()
             || !self.direction.finite()
-            || self.direction.norm() < 1e-15
+            || norm < 1e-15
             || !self.weight.is_finite()
             || self.weight < 0.0
             || !self.wavelength_um.is_finite()
@@ -148,7 +149,7 @@ impl Ray {
                 detail: format!("発射光線 {} の設定が不正です", self.id),
             });
         }
-        self.direction = self.direction.unit();
+        self.direction = self.direction / norm;
         Ok(())
     }
     pub fn validate(&mut self, scene: &PreparedScene) -> Result<()> {
@@ -188,15 +189,59 @@ pub struct RayGenerator<'a> {
     offsets: Vec<usize>,
 }
 
+struct PreparedSpectrum<'a> {
+    spectrum: &'a crate::spectrum::Spectrum,
+    total: f64,
+    prefix: Vec<f64>,
+    margin: f64,
+}
+impl<'a> PreparedSpectrum<'a> {
+    fn new(spectrum: &'a crate::spectrum::Spectrum) -> Self {
+        let mut prefix = Vec::with_capacity(spectrum.samples.len());
+        let mut sum = 0.0;
+        for &[_, w] in &spectrum.samples {
+            sum += w;
+            prefix.push(sum);
+        }
+        let margin = 4.0 * (spectrum.samples.len().max(1) as f64) * f64::EPSILON * sum;
+        Self {
+            spectrum,
+            total: sum,
+            prefix,
+            margin,
+        }
+    }
+    #[inline]
+    fn sample(&self, u: f64) -> f64 {
+        let target = u * self.total;
+        let idx = self.prefix.partition_point(|&s| s <= target);
+        if idx < self.spectrum.samples.len() {
+            let prev = if idx == 0 { 0.0 } else { self.prefix[idx - 1] };
+            let next = self.prefix[idx];
+            if self.spectrum.samples[idx][1] > 0.0
+                && target - prev > self.margin
+                && next - target > self.margin
+            {
+                return self.spectrum.samples[idx][0];
+            }
+        }
+        self.spectrum.sample_with_total(u, self.total)
+    }
+}
+
 struct PreparedSource<'a> {
     source: &'a Source,
-    spectral_power: f64,
+    spectrum: Option<PreparedSpectrum<'a>>,
+    sobol_template: Option<Sobol>,
+    ray_weight: f64,
+    one_minus_cos_cone: f64,
     w: V3,
     u: V3,
     v: V3,
     pupil_frame: Option<Frame>,
     optical_pupil: Option<crate::illumination::PreparedPupil>,
     profiles: Option<[Option<SuperGaussian>; 4]>,
+    gaussians: Option<[TruncatedGaussian; 4]>,
     diode_frame: Option<Frame>,
 }
 
@@ -251,8 +296,8 @@ impl RayGenerator<'_> {
             let mut sobol = source
                 .as_ref()
                 .ok()
-                .filter(|s| s.source.sampling == Sampling::Sobol && start < end)
-                .map(|source| Sobol::new(source.source.seed));
+                .filter(|_| start < end)
+                .and_then(|s| s.sobol_template.clone());
             let error = sobol.as_mut().and_then(|s| s.seek(start as u64).err());
             let end = if error.is_some() { start } else { end };
             error
@@ -274,10 +319,11 @@ impl<'a> PreparedSource<'a> {
                 "Sobolの光線数は光源ごとに2^52本までです".into(),
             ));
         }
-        let spectral_power = source
-            .spectrum
-            .as_ref()
-            .map_or(0., |s| s.samples.iter().map(|v| v[1]).sum());
+        let spectrum = source.spectrum.as_ref().map(PreparedSpectrum::new);
+        let sobol_template = (source.sampling == Sampling::Sobol && source.count > 0)
+            .then(|| Sobol::new(source.seed));
+        let ray_weight = source.total_weight / source.count as f64;
+        let one_minus_cos_cone = 1.0 - source.cone_half_angle_deg.to_radians().cos();
         let w = source.direction.unit();
         let helper = if w.0[2].abs() < 0.9 {
             V3([0.0, 0.0, 1.0])
@@ -311,6 +357,14 @@ impl<'a> PreparedSource<'a> {
                     .then(|| SuperGaussian::new(width, factor, limit))
             })
         });
+        let gaussians = source.diode.as_ref().map(|d| {
+            [
+                TruncatedGaussian::new(d.gaussian_width_mm[0] / 2.0, d.half_width_mm[0]),
+                TruncatedGaussian::new(d.gaussian_width_mm[1] / 2.0, d.half_width_mm[1]),
+                TruncatedGaussian::new(d.divergence_deg[0] / 2.0, 89.999999),
+                TruncatedGaussian::new(d.divergence_deg[1] / 2.0, 89.999999),
+            ]
+        });
         let diode_frame = source.diode.as_ref().map(|diode| {
             Frame::new(&Pose {
                 translation_mm: source.origin_mm,
@@ -319,13 +373,17 @@ impl<'a> PreparedSource<'a> {
         });
         Ok(Self {
             source,
-            spectral_power,
+            spectrum,
+            sobol_template,
+            ray_weight,
+            one_minus_cos_cone,
             w,
             u,
             v,
             pupil_frame,
             optical_pupil,
             profiles,
+            gaussians,
             diode_frame,
         })
     }
@@ -340,16 +398,20 @@ impl<'a> PreparedSource<'a> {
     ) -> Result<Ray> {
         let Self {
             source,
-            spectral_power,
+            spectrum,
+            ray_weight,
+            one_minus_cos_cone,
             w,
             u,
             v,
             pupil_frame,
             optical_pupil,
             profiles,
+            gaussians,
             ..
         } = self;
-        let (w, u, v, spectral_power) = (*w, *u, *v, *spectral_power);
+        let (w, u, v, ray_weight, one_minus_cos_cone) =
+            (*w, *u, *v, *ray_weight, *one_minus_cos_cone);
         let mut state = source
             .seed
             .wrapping_add((j as u64).wrapping_mul(0xd1342543de82ef95));
@@ -365,55 +427,15 @@ impl<'a> PreparedSource<'a> {
                 0.0,
             ],
         };
-        let radius = source.disk_radius_mm * sample[0].sqrt();
-        let phi = std::f64::consts::TAU * sample[1];
-        let cos_theta = 1.0 - sample[2] * (1.0 - source.cone_half_angle_deg.to_radians().cos());
-        let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
-        let angle = std::f64::consts::TAU * sample[3];
         let mut ray = Ray {
             id: id as u64,
-            position_mm: source.origin_mm + u * (radius * phi.cos()) + v * (radius * phi.sin()),
-            direction: w * cos_theta
-                + u * (sin_theta * angle.cos())
-                + v * (sin_theta * angle.sin()),
-            weight: source.total_weight / source.count as f64,
+            position_mm: source.origin_mm,
+            direction: w,
+            weight: ray_weight,
             wavelength_um: source.wavelength_um,
             medium: source.medium,
             optical_path_mm: 0.0,
         };
-        if let Some((p, frame)) = source.pupil.as_ref().zip(pupil_frame.as_ref())
-            && p.optical.is_none()
-        {
-            let xy = match p.aperture {
-                Aperture::Circle { radius_mm } => {
-                    let r = radius_mm * sample[0].sqrt();
-                    [r * phi.cos(), r * phi.sin()]
-                }
-                Aperture::Rectangle {
-                    half_width_mm,
-                    half_height_mm,
-                } => [
-                    (2. * sample[0] - 1.) * half_width_mm,
-                    (2. * sample[1] - 1.) * half_height_mm,
-                ],
-            };
-            let (hx, hy) = p.aperture.bounds();
-            let xy = if p.vignetting.is_zero() {
-                xy
-            } else {
-                let normalized = p.vignetting.transform([xy[0] / hx, xy[1] / hy]);
-                [normalized[0] * hx, normalized[1] * hy]
-            };
-            let target = frame.world_point(V3([xy[0], xy[1], 0.]));
-            if p.finite_object {
-                ray.position_mm = source.origin_mm;
-                ray.direction = (target - source.origin_mm).unit();
-            } else {
-                let n = frame.world_vector(V3([0., 0., 1.]));
-                ray.position_mm = target - w * ((target - source.origin_mm).dot(n) / w.dot(n));
-                ray.direction = w;
-            }
-        }
         if let Some(diode) = &source.diode {
             let frame = self.diode_frame.as_ref().ok_or_else(|| {
                 crate::Error::Internal("ダイオード光源の座標系がありません".into())
@@ -432,29 +454,16 @@ impl<'a> PreparedSource<'a> {
                 let angular_profile = profiles.as_ref().and_then(|p| p[2 + axis].as_ref());
                 if sobol.is_some() {
                     if diode.astigmatism_mm == 0. {
-                        xy[axis] += spatial_profile.map_or_else(
-                            || {
-                                gaussian_quantile(
-                                    sample[axis],
-                                    diode.gaussian_width_mm[axis] / 2.0,
-                                    diode.half_width_mm[axis],
-                                )
-                            },
-                            |p| p.quantile(sample[axis]),
-                        );
+                        xy[axis] += match spatial_profile {
+                            Some(p) => p.quantile(sample[axis]),
+                            None => gaussians.map_or(0.0, |g| g[axis].quantile(sample[axis])),
+                        };
                     }
-                    angle[axis] = angular_profile
-                        .map_or_else(
-                            || {
-                                gaussian_quantile(
-                                    sample[2 + axis],
-                                    diode.divergence_deg[axis] / 2.0,
-                                    89.999999,
-                                )
-                            },
-                            |p| p.quantile(sample[2 + axis]),
-                        )
-                        .to_radians();
+                    angle[axis] = match angular_profile {
+                        Some(p) => p.quantile(sample[2 + axis]),
+                        None => gaussians.map_or(0.0, |g| g[2 + axis].quantile(sample[2 + axis])),
+                    }
+                    .to_radians();
                 } else {
                     if diode.astigmatism_mm == 0. {
                         xy[axis] += match spatial_profile {
@@ -484,16 +493,59 @@ impl<'a> PreparedSource<'a> {
             ray.direction = frame
                 .world_vector(V3([angle[0].tan(), angle[1].tan(), 1.0]).unit())
                 .unit();
+        } else if let Some((p, frame)) = source.pupil.as_ref().zip(pupil_frame.as_ref())
+            && p.optical.is_none()
+        {
+            let xy = match p.aperture {
+                Aperture::Circle { radius_mm } => {
+                    let r = radius_mm * sample[0].sqrt();
+                    let (sin_phi, cos_phi) = (std::f64::consts::TAU * sample[1]).sin_cos();
+                    [r * cos_phi, r * sin_phi]
+                }
+                Aperture::Rectangle {
+                    half_width_mm,
+                    half_height_mm,
+                } => [
+                    (2. * sample[0] - 1.) * half_width_mm,
+                    (2. * sample[1] - 1.) * half_height_mm,
+                ],
+            };
+            let (hx, hy) = p.aperture.bounds();
+            let xy = if p.vignetting.is_zero() {
+                xy
+            } else {
+                let normalized = p.vignetting.transform([xy[0] / hx, xy[1] / hy]);
+                [normalized[0] * hx, normalized[1] * hy]
+            };
+            let target = frame.world_point(V3([xy[0], xy[1], 0.]));
+            if p.finite_object {
+                ray.position_mm = source.origin_mm;
+                ray.direction = (target - source.origin_mm).unit();
+            } else {
+                let n = frame.world_vector(V3([0., 0., 1.]));
+                ray.position_mm = target - w * ((target - source.origin_mm).dot(n) / w.dot(n));
+                ray.direction = w;
+            }
+        } else if optical_pupil.is_none() {
+            let radius = source.disk_radius_mm * sample[0].sqrt();
+            let (sin_phi, cos_phi) = (std::f64::consts::TAU * sample[1]).sin_cos();
+            ray.position_mm = source.origin_mm + u * (radius * cos_phi) + v * (radius * sin_phi);
+            if one_minus_cos_cone != 0.0 {
+                let cos_theta = 1.0 - sample[2] * one_minus_cos_cone;
+                let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
+                let (sin_angle, cos_angle) = (std::f64::consts::TAU * sample[3]).sin_cos();
+                ray.direction =
+                    w * cos_theta + u * (sin_theta * cos_angle) + v * (sin_theta * sin_angle);
+            } else {
+                ray.direction = w;
+            }
         }
-        if let Some(spectrum) = &source.spectrum {
-            ray.wavelength_um = spectrum.sample_with_total(
-                if sobol.is_some() {
-                    sample[6]
-                } else {
-                    uniform(&mut state)
-                },
-                spectral_power,
-            );
+        if let Some(spectrum) = spectrum {
+            ray.wavelength_um = spectrum.sample(if sobol.is_some() {
+                sample[6]
+            } else {
+                uniform(&mut state)
+            });
         }
         if let Some(pupil) = &optical_pupil {
             let (position, direction) = pupil

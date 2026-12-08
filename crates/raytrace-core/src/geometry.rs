@@ -129,6 +129,54 @@ fn bounded_interval(surface: &PreparedSurface, p: V3, d: V3) -> Option<(f64, f64
     (low <= high + 1e-12 && high > RAY_EPS_MM).then_some((low, high.max(low)))
 }
 
+fn strictly_inside_bounds(aperture: &Aperture, point: V3, d: V3, t: f64) -> bool {
+    if !(t > 2.0 * RAY_EPS_MM && t < 1e12 && d.0[2].abs() > 1e-9) {
+        return false;
+    }
+    match *aperture {
+        Aperture::Circle { radius_mm } => {
+            point.0[0] * point.0[0] + point.0[1] * point.0[1]
+                <= radius_mm * radius_mm * (1.0 - 1e-6)
+        }
+        Aperture::Rectangle {
+            half_width_mm,
+            half_height_mm,
+        } => {
+            point.0[0].abs() <= half_width_mm * (1.0 - 1e-6)
+                && point.0[1].abs() <= half_height_mm * (1.0 - 1e-6)
+        }
+    }
+}
+
+/// Sag only (without derivatives), keeping identical floating-point operations to [`sag`].
+fn sag_z(shape: &Shape, x: f64, y: f64) -> Option<f64> {
+    let (radius, conic, coefficients): (f64, f64, &[f64]) = match shape {
+        Shape::TriangleMesh { .. } | Shape::ConicalSide { .. } => return None,
+        Shape::Plane => return Some(0.0),
+        Shape::Sphere { radius_mm } => (*radius_mm, 0.0, &[]),
+        Shape::FlatEvenAsphere { coefficients } => (f64::INFINITY, 0.0, coefficients),
+        Shape::EvenAsphere {
+            radius_mm,
+            conic,
+            coefficients,
+        } => (*radius_mm, *conic, coefficients),
+    };
+    let c = 1.0 / radius;
+    let r2 = x * x + y * y;
+    let radicand = 1.0 - (1.0 + conic) * c * c * r2;
+    if radicand <= 1e-14 {
+        return None;
+    }
+    let root = radicand.sqrt();
+    let mut z = c * r2 / (1.0 + root);
+    let mut power = r2;
+    for a in coefficients {
+        z += a * power * r2;
+        power *= r2;
+    }
+    z.is_finite().then_some(z)
+}
+
 /// Sag and derivatives with respect to x and y.
 pub fn sag(shape: &Shape, x: f64, y: f64) -> Option<(f64, f64, f64)> {
     let (radius, conic, coefficients): (f64, f64, &[f64]) = match shape {
@@ -200,16 +248,25 @@ pub fn intersect_ordered(surface: &PreparedSurface, p_world: V3, d_world: V3) ->
             }
         }
     }
-    intersect_local(surface, p, d)
+    intersect_local(surface, p, d, f64::INFINITY)
 }
 
 pub fn intersect(surface: &PreparedSurface, p_world: V3, d_world: V3) -> Result<Hit, Miss> {
-    let p = surface.frame.local_point(p_world);
-    let d = surface.frame.local_vector(d_world);
-    intersect_local(surface, p, d)
+    intersect_within(surface, p_world, d_world, f64::INFINITY)
 }
 
-fn intersect_local(surface: &PreparedSurface, p: V3, d: V3) -> Result<Hit, Miss> {
+pub(crate) fn intersect_within(
+    surface: &PreparedSurface,
+    p_world: V3,
+    d_world: V3,
+    limit: f64,
+) -> Result<Hit, Miss> {
+    let p = surface.frame.local_point(p_world);
+    let d = surface.frame.local_vector(d_world);
+    intersect_local(surface, p, d, limit)
+}
+
+fn intersect_local(surface: &PreparedSurface, p: V3, d: V3, limit: f64) -> Result<Hit, Miss> {
     if matches!(surface.spec.shape, Shape::Plane) {
         if d.0[2].abs() < 1e-14 {
             return Err(Miss::Geometry);
@@ -223,8 +280,10 @@ fn intersect_local(surface: &PreparedSurface, p: V3, d: V3) -> Result<Hit, Miss>
             return Err(Miss::Geometry);
         }
         // Keep the original bounding predicate for all possible hits, including
-        // grazing circular apertures. Reject ordinary misses before that work.
-        bounded_interval(surface, p, d).ok_or(Miss::Geometry)?;
+        // grazing circular apertures. Skip the expensive slab test when strictly interior.
+        if !strictly_inside_bounds(&surface.spec.aperture, point, d, t) {
+            bounded_interval(surface, p, d).ok_or(Miss::Geometry)?;
+        }
         let normal = surface.frame.plane_normal();
         return Ok(Hit {
             distance_mm: t,
@@ -232,6 +291,45 @@ fn intersect_local(surface: &PreparedSurface, p: V3, d: V3) -> Result<Hit, Miss>
             local_point: point,
             normal,
             geometric_normal: normal,
+        });
+    }
+    if let Shape::Sphere { radius_mm } = surface.spec.shape {
+        let q = p - V3([0.0, 0.0, radius_mm]);
+        let a = d.dot(d);
+        let b = q.dot(d) / a;
+        let closest = q - d * b;
+        let discriminant = radius_mm * radius_mm - closest.dot(closest);
+        if discriminant < 0.0 {
+            return Err(Miss::Geometry);
+        }
+        let root = (discriminant / a).sqrt();
+        let t = [-b - root, -b + root]
+            .into_iter()
+            .filter(|t| *t > RAY_EPS_MM)
+            .find(|t| ((p + d * *t).0[2] - radius_mm) * radius_mm <= 0.0)
+            .ok_or(Miss::Geometry)?;
+        if !t.is_finite() || t <= RAY_EPS_MM {
+            return Err(Miss::Geometry);
+        }
+        let point = p + d * t;
+        if !surface.spec.aperture.contains(point.0[0], point.0[1]) {
+            return Err(Miss::Geometry);
+        }
+        if !strictly_inside_bounds(&surface.spec.aperture, point, d, t) {
+            bounded_interval(surface, p, d).ok_or(Miss::Geometry)?;
+        }
+        let (_, gx, gy) =
+            sag(&surface.spec.shape, point.0[0], point.0[1]).ok_or(Miss::Numerical)?;
+        let normal = surface
+            .frame
+            .world_vector(V3([-gx, -gy, 1.0]).unit())
+            .unit();
+        return Ok(Hit {
+            geometric_normal: normal,
+            distance_mm: t,
+            point: surface.frame.world_point(point),
+            local_point: point,
+            normal,
         });
     }
     let (t_low, t_high) = bounded_interval(surface, p, d).ok_or(Miss::Geometry)?;
@@ -269,22 +367,35 @@ fn intersect_local(surface: &PreparedSurface, p: V3, d: V3) -> Result<Hit, Miss>
             .find(|t| t.is_finite() && *t > RAY_EPS_MM && *t >= t_low - 1e-9 && *t <= t_high + 1e-9)
             .ok_or(Miss::Geometry)?;
         let point = p + d * distance_mm;
-        let normal = V3([
-            point.0[0],
-            point.0[1],
-            -k * (radius_start_mm + k * point.0[2]),
-        ])
-        .unit();
+        let normal = surface
+            .frame
+            .world_vector(
+                V3([
+                    point.0[0],
+                    point.0[1],
+                    -k * (radius_start_mm + k * point.0[2]),
+                ])
+                .unit(),
+            )
+            .unit();
         return Ok(Hit {
-            geometric_normal: surface.frame.world_vector(normal).unit(),
+            geometric_normal: normal,
             distance_mm,
             local_point: point,
             point: surface.frame.world_point(point),
-            normal: surface.frame.world_vector(normal).unit(),
+            normal,
         });
     }
     if let Some(mesh) = &surface.mesh {
-        let h = mesh.hit_with_normals(p, d).ok_or(Miss::Geometry)?;
+        // Use `next_up()` so an exact distance tie at `limit` is still found for surface-order tie-breaking.
+        let mesh_limit = if limit.is_finite() {
+            limit.next_up()
+        } else {
+            limit
+        };
+        let h = mesh
+            .hit_with_normals_within(p, d, mesh_limit)
+            .ok_or(Miss::Geometry)?;
         let distance_mm = h.distance_mm;
         let local_point = p + d * distance_mm;
         return Ok(Hit {
@@ -295,25 +406,12 @@ fn intersect_local(surface: &PreparedSurface, p: V3, d: V3) -> Result<Hit, Miss>
             geometric_normal: surface.frame.world_vector(h.geometric_normal).unit(),
         });
     }
-    let t = match &surface.spec.shape {
-        Shape::TriangleMesh { .. } | Shape::ConicalSide { .. } | Shape::Plane => {
+    let (t, point, gx, gy) = match &surface.spec.shape {
+        Shape::TriangleMesh { .. }
+        | Shape::ConicalSide { .. }
+        | Shape::Plane
+        | Shape::Sphere { .. } => {
             return Err(Miss::Numerical);
-        }
-        Shape::Sphere { radius_mm } => {
-            let q = p - V3([0.0, 0.0, *radius_mm]);
-            let a = d.dot(d);
-            let b = q.dot(d) / a;
-            let closest = q - d * b;
-            let discriminant = radius_mm * radius_mm - closest.dot(closest);
-            if discriminant < 0.0 {
-                return Err(Miss::Geometry);
-            }
-            let root = (discriminant / a).sqrt();
-            [-b - root, -b + root]
-                .into_iter()
-                .filter(|t| *t > RAY_EPS_MM)
-                .find(|t| ((p + d * *t).0[2] - radius_mm) * radius_mm <= 0.0)
-                .ok_or(Miss::Geometry)?
         }
         Shape::EvenAsphere { .. } | Shape::FlatEvenAsphere { .. } => {
             // Use the fast solver when monotonicity proves a unique intersection;
@@ -324,7 +422,7 @@ fn intersect_local(surface: &PreparedSurface, p: V3, d: V3) -> Result<Hit, Miss>
             }
             let residual_at = |t: f64| -> Option<f64> {
                 let q = p + d * t;
-                Some(q.0[2] - sag(&surface.spec.shape, q.0[0], q.0[1])?.0)
+                Some(q.0[2] - sag_z(&surface.spec.shape, q.0[0], q.0[1])?)
             };
             let mut lo = t_low;
             let mut hi = t_high;
@@ -340,7 +438,7 @@ fn intersect_local(surface: &PreparedSurface, p: V3, d: V3) -> Result<Hit, Miss>
             } else {
                 (-p.0[2] / d.0[2]).clamp(lo, hi)
             };
-            let mut converged = false;
+            let mut converged = None;
             for _ in 0..64 {
                 let point = p + d * t;
                 let (z, gx, gy) =
@@ -354,7 +452,7 @@ fn intersect_local(surface: &PreparedSurface, p: V3, d: V3) -> Result<Hit, Miss>
                     || residual.abs() <= derivative.abs() * tolerance
                     || hi - lo <= tolerance
                 {
-                    converged = true;
+                    converged = Some((t, point, gx, gy));
                     break;
                 }
                 if residual.signum() == flo.signum() {
@@ -373,29 +471,25 @@ fn intersect_local(surface: &PreparedSurface, p: V3, d: V3) -> Result<Hit, Miss>
                     0.5 * (lo + hi)
                 };
             }
-            if !converged {
-                return Err(Miss::Numerical);
-            }
-            t
+            converged.ok_or(Miss::Numerical)?
         }
     };
     if !t.is_finite() || t <= RAY_EPS_MM {
         return Err(Miss::Geometry);
     }
-    let point = p + d * t;
     if !surface.spec.aperture.contains(point.0[0], point.0[1]) {
         return Err(Miss::Geometry);
     }
-    let (_, gx, gy) = sag(&surface.spec.shape, point.0[0], point.0[1]).ok_or(Miss::Numerical)?;
+    let normal = surface
+        .frame
+        .world_vector(V3([-gx, -gy, 1.0]).unit())
+        .unit();
     Ok(Hit {
-        geometric_normal: surface.frame.world_vector(V3([-gx, -gy, 1.]).unit()).unit(),
+        geometric_normal: normal,
         distance_mm: t,
         point: surface.frame.world_point(point),
         local_point: point,
-        normal: surface
-            .frame
-            .world_vector(V3([-gx, -gy, 1.0]).unit())
-            .unit(),
+        normal,
     })
 }
 
@@ -437,7 +531,12 @@ fn oblique_asphere_hit(
         sag(&surface.spec.shape, q.0[0], q.0[1])
             .map(|v| (q.0[2] - v.0, d.0[2] - v.1 * d.0[0] - v.2 * d.0[1]))
     };
+    let residual_only = |t| {
+        let q = p + d * t;
+        Some(q.0[2] - sag_z(&surface.spec.shape, q.0[0], q.0[1])?)
+    };
     let transverse2 = d.0[0] * d.0[0] + d.0[1] * d.0[1];
+    let p_norm = p.norm();
     let mut stack = [(0.0, 0.0); 64];
     let mut count = 1;
     stack[0] = (lo, hi);
@@ -466,12 +565,12 @@ fn oblique_asphere_hit(
         if fm.abs() > df.abs() * half + 0.5 * curvature * half * half + roundoff {
             continue;
         }
-        let tolerance = 32. * f64::EPSILON * (1. + a.abs().max(b.abs()).max(p.norm()));
+        let tolerance = 32. * f64::EPSILON * (1. + a.abs().max(b.abs()).max(p_norm));
         let monotone = df.abs() > curvature * half + roundoff;
         let terminal = b - a <= tolerance || mid == a || mid == b;
         if monotone || terminal {
-            let (mut fa, _) = value(a).ok_or(Miss::Numerical)?;
-            let (mut fb, _) = value(b).ok_or(Miss::Numerical)?;
+            let mut fa = residual_only(a).ok_or(Miss::Numerical)?;
+            let mut fb = residual_only(b).ok_or(Miss::Numerical)?;
             let mut left = a;
             if fa != 0. && fb != 0. && fa.signum() == fb.signum() {
                 if monotone {
@@ -492,7 +591,7 @@ fn oblique_asphere_hit(
                     break;
                 }
                 let t = left + (right - left) * 0.5;
-                let (f, _) = value(t).ok_or(Miss::Numerical)?;
+                let f = residual_only(t).ok_or(Miss::Numerical)?;
                 if f.signum() == fa.signum() {
                     left = t;
                     fa = f;
@@ -515,15 +614,16 @@ fn oblique_asphere_hit(
             }
             let (_, gx, gy) = sag(&surface.spec.shape, local_point.0[0], local_point.0[1])
                 .ok_or(Miss::Numerical)?;
+            let normal = surface
+                .frame
+                .world_vector(V3([-gx, -gy, 1.0]).unit())
+                .unit();
             return Ok(Hit {
-                geometric_normal: surface.frame.world_vector(V3([-gx, -gy, 1.]).unit()).unit(),
+                geometric_normal: normal,
                 distance_mm: candidate,
                 local_point,
                 point: surface.frame.world_point(local_point),
-                normal: surface
-                    .frame
-                    .world_vector(V3([-gx, -gy, 1.0]).unit())
-                    .unit(),
+                normal,
             });
         }
         if count + 2 > stack.len() {

@@ -648,12 +648,14 @@ impl<'a> Mesher<'a> {
         } = context;
         for _ in 0..28 {
             let mut split = BTreeSet::new();
+            let mut checked = HashSet::new();
             let mut centers = Vec::new();
             let mut acceptable = true;
             for (ti, tri) in triangles.iter().enumerate() {
                 for j in 0..3 {
                     let (a, b) = (tri[j], tri[(j + 1) % 3]);
-                    if boundary.contains(&key(a, b)) {
+                    let edge_key = key(a, b);
+                    if boundary.contains(&edge_key) || !checked.insert(edge_key) {
                         continue;
                     }
                     let uv = std::array::from_fn(|i| (vertices[a].uv[i] + vertices[b].uv[i]) * 0.5);
@@ -671,7 +673,7 @@ impl<'a> Mesher<'a> {
                     // Refine a wider band than the acceptance threshold to
                     // avoid a succession of almost-critical Delaunay edge flips.
                     if wraps || error > self.tolerance * 0.07 || angle < 0.08f64.cos() {
-                        split.insert(key(a, b));
+                        split.insert(edge_key);
                     }
                 }
                 let uv = std::array::from_fn(|i| {
@@ -694,20 +696,22 @@ impl<'a> Mesher<'a> {
             }
             for &(a, b) in &split {
                 let uv = std::array::from_fn(|i| (vertices[a].uv[i] + vertices[b].uv[i]) * 0.5);
+                let (point, normal) = surface.point_and_normal(uv)?;
                 vertices.push(Vertex {
                     uv,
-                    point: surface.point(uv),
-                    normal: surface.normal(uv)? * sign,
+                    point,
+                    normal: normal * sign,
                 });
             }
             for i in centers {
                 let uv = std::array::from_fn(|a| {
                     triangles[i].iter().map(|&j| vertices[j].uv[a]).sum::<f64>() / 3.
                 });
+                let (point, normal) = surface.point_and_normal(uv)?;
                 vertices.push(Vertex {
                     uv,
-                    point: surface.point(uv),
-                    normal: surface.normal(uv)? * sign,
+                    point,
+                    normal: normal * sign,
                 });
             }
             *triangles = triangulate(vertices, boundary, rings, metric)?;
@@ -730,6 +734,7 @@ impl<'a> Mesher<'a> {
                 .map_err(|e| crate::Error::step(format!("STEP face #{id}: {e}")))?;
         }
         let (mut vertices, mut normals, mut triangles) = (Vec::new(), Vec::new(), Vec::new());
+        let inverse = transform.inverse()?;
         for id in faces {
             let (v, t) = self
                 .face(id)
@@ -737,7 +742,7 @@ impl<'a> Mesher<'a> {
             let offset = vertices.len();
             for v in v {
                 vertices.push(transform.point(v.point) * scale);
-                normals.push(transform.normal(v.normal)?);
+                normals.push(Transform::normal_with_inverse(&inverse, v.normal)?);
             }
             triangles.extend(t.into_iter().map(|t| t.map(|i| (i + offset) as u32)));
             if triangles.len() > MAX_TRIANGLES {

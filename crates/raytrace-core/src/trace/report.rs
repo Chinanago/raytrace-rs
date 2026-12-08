@@ -188,6 +188,14 @@ impl Report {
         })
     }
     pub(super) fn merge(mut self, other: Self) -> Self {
+        for (a, b) in self.detectors.iter_mut().zip(&other.detectors) {
+            for (wa, &wb) in a.weights.iter_mut().zip(&b.weights) {
+                *wa += wb;
+            }
+        }
+        self.merge_without_detectors(other)
+    }
+    pub(super) fn merge_without_detectors(mut self, other: Self) -> Self {
         self.budget.merge(&other.budget);
         self.surface_intersections += other.surface_intersections;
         self.total_internal_reflections += other.total_internal_reflections;
@@ -200,11 +208,6 @@ impl Report {
             a.detected_weight += b.detected_weight;
             a.geometric_miss_weight += b.geometric_miss_weight;
             a.normal_fallbacks += b.normal_fallbacks;
-        }
-        for (a, b) in self.detectors.iter_mut().zip(other.detectors) {
-            for (wa, wb) in a.weights.iter_mut().zip(b.weights) {
-                *wa += wb;
-            }
         }
         self.terminals.extend(other.terminals);
         self.paths.extend(other.paths);
@@ -252,10 +255,10 @@ impl Report {
         make: impl FnOnce() -> TraceDiagnostic,
     ) {
         if let Some(existing) = self.diagnostics.iter_mut().find(|d| {
-            d.reason == key.0
-                && d.surface == key.1
-                && d.expected_medium == key.2
+            d.surface == key.1
                 && d.actual_medium == key.3
+                && d.expected_medium == key.2
+                && d.reason == key.0
         }) {
             existing.branch_count += count;
             existing.weight += weight;

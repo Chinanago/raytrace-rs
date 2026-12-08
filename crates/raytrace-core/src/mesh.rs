@@ -8,12 +8,21 @@ struct Node {
     range: std::ops::Range<usize>,
     children: Option<[usize; 2]>,
 }
+#[derive(Clone, Copy, Debug)]
+struct Tri {
+    a: V3,
+    e1: V3,
+    e2: V3,
+    /// Precomputed `1e-12 * e1.norm() * e2.norm()` so ray tests avoid per-triangle `sqrt`.
+    det_scale: f64,
+    /// Original triangle index for deterministic tie-breaking and normal lookup.
+    index: u32,
+}
 #[derive(Clone, Debug)]
 struct Data {
-    vertices: Vec<V3>,
     normals: Vec<V3>,
     triangles: Vec<[u32; 3]>,
-    order: Vec<usize>,
+    ordered: Vec<Tri>,
     nodes: Vec<Node>,
 }
 #[derive(Clone, Debug)]
@@ -24,64 +33,78 @@ pub struct MeshHit {
     pub normal: V3,
     pub geometric_normal: V3,
 }
-fn intersects(min: V3, max: V3, p: V3, d: V3, limit: f64) -> bool {
+#[inline(always)]
+fn entry(min: V3, max: V3, p: V3, d: V3, inv_d: V3, fast_inv: bool, limit: f64) -> Option<f64> {
     let mut lo: f64 = 1e-8;
     let mut hi = limit;
+    if fast_inv {
+        for a in 0..3 {
+            let t0 = (min.0[a] - p.0[a]) * inv_d.0[a];
+            let t1 = (max.0[a] - p.0[a]) * inv_d.0[a];
+            lo = lo.max(t0.min(t1));
+            hi = hi.min(t0.max(t1));
+        }
+        return (lo <= hi + 1e-10).then_some(lo);
+    }
     for a in 0..3 {
         if d.0[a].abs() < 1e-15 {
             if p.0[a] < min.0[a] - 1e-10 || p.0[a] > max.0[a] + 1e-10 {
-                return false;
+                return None;
             }
         } else {
-            let t0 = (min.0[a] - p.0[a]) / d.0[a];
-            let t1 = (max.0[a] - p.0[a]) / d.0[a];
+            let (t0, t1) = if inv_d.0[a].is_finite() {
+                (
+                    (min.0[a] - p.0[a]) * inv_d.0[a],
+                    (max.0[a] - p.0[a]) * inv_d.0[a],
+                )
+            } else {
+                ((min.0[a] - p.0[a]) / d.0[a], (max.0[a] - p.0[a]) / d.0[a])
+            };
             lo = lo.max(t0.min(t1));
             hi = hi.min(t0.max(t1));
         }
     }
-    lo <= hi + 1e-10
+    (lo <= hi + 1e-10).then_some(lo)
 }
-impl Data {
-    fn build(&mut self, start: usize, end: usize) -> usize {
-        let mut min = V3([f64::INFINITY; 3]);
-        let mut max = V3([f64::NEG_INFINITY; 3]);
-        for k in start..end {
-            for i in self.triangles[self.order[k]] {
-                for a in 0..3 {
-                    min.0[a] = min.0[a].min(self.vertices[i as usize].0[a]);
-                    max.0[a] = max.0[a].max(self.vertices[i as usize].0[a]);
-                }
-            }
+struct BuildTri {
+    index: usize,
+    min: V3,
+    max: V3,
+    centre: V3,
+}
+fn build_nodes(items: &mut [BuildTri], nodes: &mut Vec<Node>, start: usize) -> usize {
+    let mut min = V3([f64::INFINITY; 3]);
+    let mut max = V3([f64::NEG_INFINITY; 3]);
+    for item in items.iter() {
+        for a in 0..3 {
+            min.0[a] = min.0[a].min(item.min.0[a]);
+            max.0[a] = max.0[a].max(item.max.0[a]);
         }
-        let index = self.nodes.len();
-        self.nodes.push(Node {
-            min,
-            max,
-            range: start..end,
-            children: None,
-        });
-        if end - start > 8 {
-            let axis = (0..3)
-                .max_by(|&a, &b| (max.0[a] - min.0[a]).total_cmp(&(max.0[b] - min.0[b])))
-                .unwrap_or(0);
-            let triangles = &self.triangles;
-            let vertices = &self.vertices;
-            self.order[start..end].sort_unstable_by(|&a, &b| {
-                let centre = |i: usize| {
-                    triangles[i]
-                        .iter()
-                        .map(|&v| vertices[v as usize].0[axis])
-                        .sum::<f64>()
-                };
-                centre(a).total_cmp(&centre(b))
-            });
-            let mid = (start + end) / 2;
-            let left = self.build(start, mid);
-            let right = self.build(mid, end);
-            self.nodes[index].children = Some([left, right]);
-        }
-        index
     }
+    let index = nodes.len();
+    let end = start + items.len();
+    nodes.push(Node {
+        min,
+        max,
+        range: start..end,
+        children: None,
+    });
+    if items.len() > 8 {
+        let axis = (0..3)
+            .max_by(|&a, &b| (max.0[a] - min.0[a]).total_cmp(&(max.0[b] - min.0[b])))
+            .unwrap_or(0);
+        let mid = items.len() / 2;
+        items.select_nth_unstable_by(mid, |a, b| {
+            a.centre.0[axis]
+                .total_cmp(&b.centre.0[axis])
+                .then(a.index.cmp(&b.index))
+        });
+        let (left_items, right_items) = items.split_at_mut(mid);
+        let left = build_nodes(left_items, nodes, start);
+        let right = build_nodes(right_items, nodes, start + mid);
+        nodes[index].children = Some([left, right]);
+    }
+    index
 }
 impl MeshAccel {
     pub fn from_shape(shape: &Shape) -> Option<Self> {
@@ -93,14 +116,48 @@ impl MeshAccel {
         else {
             return None;
         };
-        let mut data = Data {
-            vertices: vertices.clone(),
+        let mut build_items: Vec<BuildTri> = triangles
+            .iter()
+            .enumerate()
+            .map(|(index, &ids)| {
+                let v0 = vertices[ids[0] as usize];
+                let v1 = vertices[ids[1] as usize];
+                let v2 = vertices[ids[2] as usize];
+                let min = V3(std::array::from_fn(|a| v0.0[a].min(v1.0[a]).min(v2.0[a])));
+                let max = V3(std::array::from_fn(|a| v0.0[a].max(v1.0[a]).max(v2.0[a])));
+                let centre = V3(std::array::from_fn(|a| v0.0[a] + v1.0[a] + v2.0[a]));
+                BuildTri {
+                    index,
+                    min,
+                    max,
+                    centre,
+                }
+            })
+            .collect();
+        let mut nodes = Vec::with_capacity(triangles.len() / 4 + 1);
+        build_nodes(&mut build_items, &mut nodes, 0);
+        let ordered: Vec<Tri> = build_items
+            .iter()
+            .map(|item| {
+                let ids = triangles[item.index];
+                let a = vertices[ids[0] as usize];
+                let e1 = vertices[ids[1] as usize] - a;
+                let e2 = vertices[ids[2] as usize] - a;
+                Tri {
+                    a,
+                    e1,
+                    e2,
+                    det_scale: 1e-12 * e1.norm() * e2.norm(),
+                    index: item.index as u32,
+                }
+            })
+            .collect();
+        let data = Data {
             normals: normals.clone(),
             triangles: triangles.clone(),
-            order: (0..triangles.len()).collect(),
-            nodes: Vec::new(),
+            ordered,
+            nodes,
         };
-        data.build(0, triangles.len());
         Some(Self(Arc::new(data)))
     }
     pub fn hit(&self, p: V3, d: V3) -> Option<(f64, V3)> {
@@ -108,64 +165,118 @@ impl MeshAccel {
             .map(|h| (h.distance_mm, h.normal))
     }
     pub fn hit_with_normals(&self, p: V3, d: V3) -> Option<MeshHit> {
+        self.hit_with_normals_within(p, d, f64::INFINITY)
+    }
+    pub(crate) fn hit_with_normals_within(&self, p: V3, d: V3, limit: f64) -> Option<MeshHit> {
         let data = &self.0;
+        let inv_d = V3(d.0.map(|v| if v.abs() < 1e-15 { 0.0 } else { 1.0 / v }));
+        let fast_inv = (0..3).all(|a| d.0[a].abs() >= 1e-15 && inv_d.0[a].is_finite());
+        let root_entry = entry(
+            data.nodes[0].min,
+            data.nodes[0].max,
+            p,
+            d,
+            inv_d,
+            fast_inv,
+            limit,
+        )?;
+        let d_norm = d.norm();
         // A balanced tree over <=1 million triangles has depth below 32.
-        let mut stack = [0usize; 64];
+        let mut stack = [(0usize, 0.0f64); 64];
+        stack[0] = (0, root_entry);
         let mut stack_len = 1;
-        let mut nearest = f64::INFINITY;
-        let mut normal = None;
-        let mut geometric_normal = V3::default();
+        let mut nearest = limit;
+        let mut best: Option<(usize, f64, f64, u32)> = None;
         while stack_len > 0 {
             stack_len -= 1;
-            let i = stack[stack_len];
-            let node = &data.nodes[i];
-            if !intersects(node.min, node.max, p, d, nearest) {
+            let (i, node_entry) = stack[stack_len];
+            if node_entry > nearest + 1e-10 {
                 continue;
             }
-            if let Some(children) = node.children {
-                stack[stack_len] = children[0];
-                stack[stack_len + 1] = children[1];
-                stack_len += 2;
+            let node = &data.nodes[i];
+            if let Some([left, right]) = node.children {
+                let a = entry(
+                    data.nodes[left].min,
+                    data.nodes[left].max,
+                    p,
+                    d,
+                    inv_d,
+                    fast_inv,
+                    nearest,
+                );
+                let b = entry(
+                    data.nodes[right].min,
+                    data.nodes[right].max,
+                    p,
+                    d,
+                    inv_d,
+                    fast_inv,
+                    nearest,
+                );
+                match (a, b) {
+                    (Some(a), Some(b)) => {
+                        let (near, far) = if a <= b {
+                            ((left, a), (right, b))
+                        } else {
+                            ((right, b), (left, a))
+                        };
+                        stack[stack_len] = far;
+                        stack[stack_len + 1] = near;
+                        stack_len += 2;
+                    }
+                    (Some(a), None) => {
+                        stack[stack_len] = (left, a);
+                        stack_len += 1;
+                    }
+                    (None, Some(b)) => {
+                        stack[stack_len] = (right, b);
+                        stack_len += 1;
+                    }
+                    (None, None) => (),
+                }
                 continue;
             }
             for k in node.range.clone() {
-                let ids = data.triangles[data.order[k]];
-                let a = data.vertices[ids[0] as usize];
-                let e1 = data.vertices[ids[1] as usize] - a;
-                let e2 = data.vertices[ids[2] as usize] - a;
-                let h = d.cross(e2);
-                let determinant = e1.dot(h);
-                if determinant.abs() <= 1e-12 * d.norm() * e1.norm() * e2.norm() {
+                let tri = &data.ordered[k];
+                let h = d.cross(tri.e2);
+                let determinant = tri.e1.dot(h);
+                if determinant.abs() <= d_norm * tri.det_scale {
                     continue;
                 }
                 let inv = 1.0 / determinant;
-                let s = p - a;
+                let s = p - tri.a;
                 let u = inv * s.dot(h);
                 if !(-1e-10..=1.0 + 1e-10).contains(&u) {
                     continue;
                 }
-                let q = s.cross(e1);
+                let q = s.cross(tri.e1);
                 let v = inv * d.dot(q);
                 if v < -1e-10 || u + v > 1.0 + 1e-10 {
                     continue;
                 }
-                let t = inv * e2.dot(q);
-                if t > 1e-8 && t < nearest {
+                let t = inv * tri.e2.dot(q);
+                if t > 1e-8
+                    && (t < nearest
+                        || (t == nearest && best.is_none_or(|(_, _, _, idx)| tri.index < idx)))
+                {
                     nearest = t;
-                    normal = Some(
-                        (data.normals[ids[0] as usize] * (1.0 - u - v)
-                            + data.normals[ids[1] as usize] * u
-                            + data.normals[ids[2] as usize] * v)
-                            .unit(),
-                    );
-                    geometric_normal = e1.cross(e2).unit();
+                    best = Some((k, u, v, tri.index));
                 }
             }
         }
-        normal.map(|n| MeshHit {
-            distance_mm: nearest,
-            normal: n,
-            geometric_normal,
+        best.map(|(k, u, v, idx)| {
+            let tri = &data.ordered[k];
+            let ids = data.triangles[idx as usize];
+            let normal = (data.normals[ids[0] as usize] * (1.0 - u - v)
+                + data.normals[ids[1] as usize] * u
+                + data.normals[ids[2] as usize] * v)
+                .unit();
+            let geometric_normal = tri.e1.cross(tri.e2).unit();
+            MeshHit {
+                distance_mm: nearest,
+                normal,
+                geometric_normal,
+            }
         })
     }
 }

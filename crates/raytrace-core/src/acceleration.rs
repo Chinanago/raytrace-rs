@@ -1,13 +1,13 @@
 //! Conservative world-space broad phase; the original surface solvers remain authoritative.
 use crate::{
-    geometry::{Hit, Miss, RAY_EPS_MM, intersect, search_start},
+    geometry::{Hit, Miss, RAY_EPS_MM, intersect_within, search_start},
     math::V3,
     model::PreparedSurface,
 };
 
 pub(crate) type Selection = Result<Option<(usize, Hit)>, (Miss, Option<usize>)>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Bounds {
     min: V3,
     max: V3,
@@ -55,12 +55,24 @@ impl Bounds {
             V3(std::array::from_fn(|a| self.max.0[a].max(other.max.0[a]))),
         )
     }
+    #[inline(always)]
     fn entry(self, ray: &BoundsRay, limit: f64) -> Option<f64> {
         // Cover local solver tolerances, inverse-frame roundoff and mesh edge tolerances.
         // These margins only admit extra candidates; they never alter the actual hit test.
         let padding = self.padding + ray.padding;
         let mut low = RAY_EPS_MM;
         let mut high = limit;
+        if ray.fast_inverse {
+            for a in 0..3 {
+                let near = self.min.0[a] - padding - ray.origin.0[a];
+                let far = self.max.0[a] + padding - ray.origin.0[a];
+                let t0 = near * ray.inverse.0[a];
+                let t1 = far * ray.inverse.0[a];
+                low = low.max(t0.min(t1));
+                high = high.min(t0.max(t1));
+            }
+            return (low <= high).then_some(low);
+        }
         for a in 0..3 {
             if ray.direction.0[a] == 0.0 {
                 if ray.origin.0[a] < self.min.0[a] - padding
@@ -90,24 +102,30 @@ struct BoundsRay {
     direction: V3,
     inverse: V3,
     padding: f64,
+    fast_inverse: bool,
 }
 impl BoundsRay {
     fn new(origin: V3, direction: V3) -> Self {
+        let inverse = V3(direction.0.map(|d| if d == 0.0 { 0.0 } else { 1.0 / d }));
+        let fast_inverse = (0..3).all(|a| direction.0[a] != 0.0 && inverse.0[a].is_finite());
         Self {
             origin,
             direction,
-            inverse: V3(direction.0.map(|d| if d == 0.0 { 0.0 } else { 1.0 / d })),
+            inverse,
             padding: 512.0 * f64::EPSILON * origin.0.into_iter().map(f64::abs).fold(0.0, f64::max),
+            fast_inverse,
         }
     }
 }
 
+#[derive(Clone, Debug)]
 struct Node {
     bounds: Bounds,
     range: std::ops::Range<usize>,
     children: Option<[usize; 2]>,
 }
 
+#[derive(Clone, Debug)]
 pub(crate) struct SurfaceIndex {
     order: Vec<usize>,
     nodes: Vec<Node>,
@@ -218,7 +236,8 @@ pub(crate) fn nearest(
     let mut numerical: Option<(usize, f64)> = None;
     let mut test = |i: usize| {
         let surface = &surfaces[i];
-        match intersect(surface, p, d) {
+        let limit = hit.as_ref().map_or(f64::INFINITY, |(_, h)| h.distance_mm);
+        match intersect_within(surface, p, d, limit) {
             Ok(candidate)
                 if hit.as_ref().is_none_or(|(j, h)| {
                     candidate.distance_mm < h.distance_mm

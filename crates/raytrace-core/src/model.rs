@@ -192,12 +192,16 @@ pub struct PreparedSurface {
     pub detector_index: Option<usize>,
     pub local_bounds: [V3; 2],
     pub max_sag_slope: f64,
+    pub(crate) origin_max_abs: f64,
+    pub(crate) coating: Option<crate::coating::PreparedCoating>,
 }
 #[derive(Clone, Debug)]
 pub struct PreparedScene {
     pub spec: Scene,
     pub surfaces: Vec<PreparedSurface>,
     pub detector_surfaces: Vec<usize>,
+    pub(crate) optics_table: crate::trace::optics::PrecomputedOptics,
+    pub(crate) surface_index: Option<std::sync::Arc<crate::acceleration::SurfaceIndex>>,
 }
 
 fn positive(v: f64) -> bool {
@@ -448,13 +452,21 @@ impl Scene {
                 crate::geometry::bounds(&surface.shape, &surface.aperture).ok_or_else(|| {
                     crate::Error::InvalidScene("面の境界が計算範囲を超えています".into())
                 })?;
+            let frame = Frame::new(&surface.pose);
+            let origin_max_abs = frame.origin.0.into_iter().map(f64::abs).fold(1.0, f64::max);
+            let coating = surface
+                .coating
+                .as_ref()
+                .map(crate::coating::PreparedCoating::new);
             surfaces.push(PreparedSurface {
                 mesh: crate::mesh::MeshAccel::from_shape(&surface.shape),
                 spec: surface.clone(),
-                frame: Frame::new(&surface.pose),
+                frame,
                 detector_index,
                 local_bounds,
                 max_sag_slope,
+                origin_max_abs,
+                coating,
             });
         }
         for (source_index, source) in self.sources.iter().enumerate() {
@@ -525,10 +537,23 @@ impl Scene {
                 detail: error.to_string(),
             })?;
         }
+        let mut source_wavelengths = Vec::new();
+        for source in &self.sources {
+            source_wavelengths.extend(source.wavelengths());
+        }
+        let optics_table =
+            crate::trace::optics::PrecomputedOptics::build(&self.materials, &source_wavelengths);
+        let surface_index = if self.mode == Mode::NonSequential {
+            crate::acceleration::SurfaceIndex::new(&surfaces).map(std::sync::Arc::new)
+        } else {
+            None
+        };
         let prepared = PreparedScene {
             spec: self,
             surfaces,
             detector_surfaces,
+            optics_table,
+            surface_index,
         };
         for (source_index, source) in prepared.spec.sources.iter().enumerate() {
             crate::illumination::PreparedPupil::new(&prepared, source).map_err(|error| {

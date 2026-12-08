@@ -147,7 +147,81 @@ impl Parameter {
         }
     }
     pub fn value(&self, d: &Design) -> Result<f64> {
-        self.slot(&mut d.clone()).copied()
+        let bad = || crate::Error::Plan("走査対象の部品・面・軸が見つかりません".into());
+        match self {
+            Self::ComponentPosition { occurrence, axis }
+            | Self::ComponentRotation { occurrence, axis } => {
+                let o = d.occurrence(occurrence).ok_or_else(bad)?;
+                let v = if matches!(self, Self::ComponentPosition { .. }) {
+                    &o.pose.translation_mm.0
+                } else {
+                    &o.pose.rotation_deg.0
+                };
+                v.get(*axis).copied().ok_or_else(bad)
+            }
+            Self::RodSize { occurrence, axis } => {
+                let index = d.occurrence_index(occurrence).ok_or_else(bad)?;
+                let r = d
+                    .occurrence_part(index)
+                    .and_then(|p| p.rod.as_ref())
+                    .ok_or_else(bad)?;
+                match axis {
+                    0 => Ok(r.width_mm),
+                    1 => Ok(r.height_mm),
+                    2 => Ok(r.length_mm),
+                    _ => Err(bad()),
+                }
+            }
+            Self::SurfacePosition {
+                occurrence,
+                surface,
+                axis,
+            }
+            | Self::SurfaceRotation {
+                occurrence,
+                surface,
+                axis,
+            } => {
+                let part = match occurrence {
+                    None => {
+                        if d.is_assembly() {
+                            return Err(crate::Error::Plan(
+                                "組立光学系は部品の位置・角度を指定してください".into(),
+                            ));
+                        }
+                        d.lone_system().ok_or_else(bad)?
+                    }
+                    Some(id) => {
+                        let index = d.occurrence_index(id).ok_or_else(bad)?;
+                        d.occurrence_part(index).ok_or_else(bad)?
+                    }
+                };
+                let s = part
+                    .scene
+                    .surfaces
+                    .iter()
+                    .find(|s| s.name == *surface)
+                    .ok_or_else(bad)?;
+                let v = if matches!(self, Self::SurfacePosition { .. }) {
+                    &s.pose.translation_mm.0
+                } else {
+                    &s.pose.rotation_deg.0
+                };
+                v.get(*axis).copied().ok_or_else(bad)
+            }
+            Self::Wavelength => {
+                if let Some(wave) = d.conditions.monochromatic_override_um {
+                    return Ok(wave);
+                }
+                d.compile()
+                    .map_err(raytrace_io::Error::from)?
+                    .scene
+                    .sources
+                    .first()
+                    .map(|s| s.wavelength_um)
+                    .ok_or_else(|| crate::Error::Plan("光源がありません".into()))
+            }
+        }
     }
     pub fn apply(&self, d: &mut Design, value: f64) -> Result<()> {
         self.validate_value(value)?;
@@ -541,7 +615,7 @@ impl ScanManifest {
                         .into(),
                     )
                 })?;
-                let prepared = scene.clone().prepare()?;
+                let prepared = scene.prepare()?;
                 let launch = pipeline::resolve_launch(&prepared, LaunchRequest::Generated)?;
                 let options = TraceOptions::default();
                 let Completion::Done(timed) = pipeline::run_timed(
@@ -574,11 +648,8 @@ impl ScanManifest {
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let file = format!("case_{i:04}.raytrace-run.json");
-                pipeline::capture(&design, &scene, &launch, self.plan.threads, options).save(
-                    &report,
-                    seconds,
-                    &dir.join(&file),
-                )?;
+                pipeline::capture(&design, &prepared.spec, &launch, self.plan.threads, options)
+                    .save(&report, seconds, &dir.join(&file))?;
                 Ok(Some(ScanCase {
                     value: self.cases[i].value,
                     secondary_value: self.cases[i].secondary_value,

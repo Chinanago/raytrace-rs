@@ -5,7 +5,7 @@
 #[cfg(target_arch = "x86_64")]
 use crate::model::{Interaction, Shape};
 use crate::{
-    geometry::{Hit, InterfaceResult},
+    math::V3,
     model::{PreparedScene, Ray},
 };
 
@@ -13,8 +13,14 @@ pub(crate) const WIDTH: usize = 4;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Step {
-    pub hit: Hit,
-    pub interface: Option<InterfaceResult>,
+    pub distance_mm: f64,
+    pub point: V3,
+    pub local_point: V3,
+    pub normal: V3,
+    pub next_direction: V3,
+    pub reflectance: f64,
+    pub incoming: f64,
+    pub after_medium: usize,
 }
 
 pub(crate) struct Plan {
@@ -363,6 +369,58 @@ mod avx {
     }
 
     #[inline(always)]
+    fn strictly_inside_bounds(aperture: &Aperture, local: V, d: V, t: F) -> bool {
+        if !F::splat(2.0 * RAY_EPS_MM)
+            .lt(t)
+            .and(t.lt(F::splat(1e12)))
+            .and(F::splat(1e-9).lt(d.0[2].abs()))
+            .all()
+        {
+            return false;
+        }
+        match *aperture {
+            Aperture::Circle { radius_mm } => (local.0[0] * local.0[0] + local.0[1] * local.0[1])
+                .le(F::splat(radius_mm * radius_mm * (1.0 - 1e-6)))
+                .all(),
+            Aperture::Rectangle {
+                half_width_mm,
+                half_height_mm,
+            } => local.0[0]
+                .abs()
+                .le(F::splat(half_width_mm * (1.0 - 1e-6)))
+                .and(local.0[1].abs().le(F::splat(half_height_mm * (1.0 - 1e-6))))
+                .all(),
+        }
+    }
+
+    #[inline(always)]
+    fn sag_z(shape: &Shape, p: V) -> Option<F> {
+        let (c, conic, coefficients): (f64, f64, &[f64]) = match shape {
+            Shape::Sphere { radius_mm } => (1. / radius_mm, 0., &[]),
+            Shape::EvenAsphere {
+                radius_mm,
+                conic,
+                coefficients,
+            } => (1. / radius_mm, *conic, coefficients),
+            Shape::FlatEvenAsphere { coefficients } => (0., 0., coefficients),
+            _ => return None,
+        };
+        let r2 = p.0[0] * p.0[0] + p.0[1] * p.0[1];
+        let radicand = F::splat(1.) - F::splat((1. + conic) * c * c) * r2;
+        if !F::splat(1e-14).lt(radicand).all() {
+            return None;
+        }
+        let root = radicand.sqrt();
+        let mut z = F::splat(c) * r2 / (F::splat(1.) + root);
+        let mut power = r2;
+        for a in coefficients {
+            z = z + F::splat(*a) * power * r2;
+            power = power * r2;
+        }
+        z.finite().then_some(z)
+    }
+
+    #[inline(always)]
     fn sag(shape: &Shape, p: V) -> Option<(F, F, F)> {
         let (c, conic, coefficients): (f64, f64, &[f64]) = match shape {
             Shape::Sphere { radius_mm } => (1. / radius_mm, 0., &[]),
@@ -395,35 +453,29 @@ mod avx {
     }
 
     #[inline(always)]
-    fn intersection(
-        surface: &PreparedSurface,
-        origin: V,
-        direction: V,
-    ) -> Option<([Hit; WIDTH], V, V)> {
+    fn intersection(surface: &PreparedSurface, origin: V, direction: V) -> Option<(F, V, V, V)> {
         let axes = surface.frame.axes();
         let frame_origin = V::splat(surface.frame.origin);
         let p = (origin - frame_origin).local(axes);
         let d = direction.local(axes);
         // Coincident sequential surfaces have a separate zero-distance rule.
         // Defer the packet if any lane might use it, before ordinary bounds.
-        let op = origin.array();
-        let lp = p.array();
-        for lane in 0..WIDTH {
-            let scale = op[lane]
-                .0
-                .into_iter()
-                .chain(surface.frame.origin.0)
-                .map(f64::abs)
-                .fold(1., f64::max);
-            let tol = 32. * f64::EPSILON * scale;
-            if lp[lane].0[2] >= surface.local_bounds[0].0[2] - tol
-                && lp[lane].0[2] <= surface.local_bounds[1].0[2] + tol
-            {
-                return None;
-            }
+        let scale = origin.0[0]
+            .abs()
+            .max(origin.0[1].abs())
+            .max(origin.0[2].abs())
+            .max(F::splat(surface.origin_max_abs));
+        let tol = F::splat(32. * f64::EPSILON) * scale;
+        if (F::splat(surface.local_bounds[0].0[2]) - tol)
+            .le(p.0[2])
+            .and(p.0[2].le(F::splat(surface.local_bounds[1].0[2]) + tol))
+            .bits()
+            != 0
+        {
+            return None;
         }
-        let (lo, hi) = bounded(surface, p, d)?;
         let zero = F::splat(0.);
+        let mut cached_grad: Option<(F, F)> = None;
         let t = match surface.spec.shape {
             Shape::Plane => {
                 if d.0[2].abs().lt(F::splat(1e-14)).bits() != 0 {
@@ -458,6 +510,7 @@ mod avx {
                 a_ok.select(first, second)
             }
             Shape::EvenAsphere { .. } | Shape::FlatEvenAsphere { .. } => {
+                let (mut lo, mut hi) = bounded(surface, p, d)?;
                 // A conservative L1 bound avoids a scalar hypot call. Passing
                 // this stricter test also selects the scalar monotone solver.
                 if !(F::splat(surface.max_sag_slope) * (d.0[0].abs() + d.0[1].abs())
@@ -467,10 +520,8 @@ mod avx {
                 {
                     return None;
                 }
-                let mut lo = lo;
-                let mut hi = hi;
-                let mut flo = (p + d * lo).0[2] - sag(&surface.spec.shape, p + d * lo)?.0;
-                let fhi = (p + d * hi).0[2] - sag(&surface.spec.shape, p + d * hi)?.0;
+                let mut flo = (p + d * lo).0[2] - sag_z(&surface.spec.shape, p + d * lo)?;
+                let fhi = (p + d * hi).0[2] - sag_z(&surface.spec.shape, p + d * hi)?;
                 let endpoint = flo.eq(zero).or(fhi.eq(zero));
                 if !endpoint
                     .or(flo.lt(zero).same_mask(fhi.lt(zero)).not())
@@ -494,6 +545,7 @@ mod avx {
                         .or((hi - lo).le(tolerance));
                     active = active.and(converged.not());
                     if active.bits() == 0 {
+                        cached_grad = Some((gx, gy));
                         break;
                     }
                     if active.and(derivative.abs().lt(F::splat(1e-14))).bits() != 0 {
@@ -522,42 +574,41 @@ mod avx {
         if !contains(&surface.spec.aperture, local) {
             return None;
         }
+        if matches!(surface.spec.shape, Shape::Plane | Shape::Sphere { .. })
+            && !strictly_inside_bounds(&surface.spec.aperture, local, d, t)
+        {
+            bounded(surface, p, d)?;
+        }
         let normal = if matches!(surface.spec.shape, Shape::Plane) {
             V::splat(surface.frame.plane_normal())
         } else {
-            let (_, gx, gy) = sag(&surface.spec.shape, local)?;
+            let (gx, gy) = match cached_grad {
+                Some(grad) => grad,
+                None => {
+                    let (_, gx, gy) = sag(&surface.spec.shape, local)?;
+                    (gx, gy)
+                }
+            };
             V([-gx, -gy, F::splat(1.)]).unit().world(axes).unit()
         };
         let world = frame_origin + local.world(axes);
-        let distances = t.array();
-        let points = world.array();
-        let locals = local.array();
-        let normals = normal.array();
-        let hits = std::array::from_fn(|lane| Hit {
-            distance_mm: distances[lane],
-            point: points[lane],
-            local_point: locals[lane],
-            normal: normals[lane],
-            geometric_normal: normals[lane],
-        });
-        Some((hits, world, normal))
+        Some((t, world, local, normal))
     }
 
     #[inline(always)]
-    fn dielectric(
+    fn dielectric_transmitted(
         d: V,
         n: V,
+        incoming: F,
         before: F,
         after: F,
         power: Option<f64>,
-    ) -> Option<([InterfaceResult; WIDTH], V)> {
+    ) -> Option<(F, V)> {
         let zero = F::splat(0.);
         let one = F::splat(1.);
-        let facing = V(std::array::from_fn(|i| {
-            zero.lt(d.dot(n)).select(-n.0[i], n.0[i])
-        }));
+        let from_minus = zero.lt(incoming);
+        let facing = V(std::array::from_fn(|i| from_minus.select(-n.0[i], n.0[i])));
         let ci = (-d.dot(facing)).max(zero).min(one);
-        let reflected = (d + facing * (F::splat(2.) * ci)).unit();
         let equal = (before - after).abs().lt(F::splat(1e-15));
         let eta = before / after;
         let st2 = eta * eta * (one - ci * ci);
@@ -579,17 +630,11 @@ mod avx {
                 (F::splat(0.5) * (rs * rs + rp * rp)).max(zero).min(one),
             )
         };
-        let r = reflectance.array();
-        let rd = reflected.array();
-        let td = transmitted.array();
-        Some((
-            std::array::from_fn(|lane| InterfaceResult {
-                reflected: rd[lane],
-                transmitted: Some(td[lane]),
-                reflectance: r[lane],
-            }),
-            transmitted,
-        ))
+        // Verify transmitted direction stays on the expected side of the normal.
+        if (transmitted.dot(n) * incoming).lt(F::splat(-1e-14)).bits() != 0 {
+            return None;
+        }
+        Some((reflectance, transmitted))
     }
 
     #[target_feature(enable = "avx2")]
@@ -604,22 +649,28 @@ mod avx {
         let mut d = V::load(rays.map(|r| r.direction));
         let mut media = rays.map(|r| r.medium);
         for surface in &scene.surfaces[..count] {
-            let Some((hits, point, normal)) = intersection(surface, p, d) else {
+            let Some((t, point, local, normal)) = intersection(surface, p, d) else {
                 return false;
             };
             p = point;
-            let interface = match surface.spec.interaction {
+            let (next_d, refl, inc, after_media) = match surface.spec.interaction {
                 Interaction::Dielectric {
                     minus_medium,
                     plus_medium,
                     reflectance,
                 } => {
-                    let incoming = d.dot(normal).array();
+                    let incoming_v = d.dot(normal);
                     // At grazing incidence, signed zero and root conditioning
                     // belong to the scalar edge-case rules, including clamp.
-                    if incoming.iter().any(|v| !v.is_finite() || v.abs() < 1e-12) {
+                    if !normal.0[0].finite()
+                        || !normal.0[1].finite()
+                        || !normal.0[2].finite()
+                        || !incoming_v.finite()
+                        || incoming_v.abs().lt(F::splat(1e-12)).bits() != 0
+                    {
                         return false;
                     }
+                    let incoming = incoming_v.array();
                     let expected =
                         incoming.map(|v| if v > 0. { minus_medium } else { plus_medium });
                     if media != expected {
@@ -633,34 +684,42 @@ mod avx {
                     } else {
                         reflectance
                     };
-                    let Some((interfaces, transmitted)) = dielectric(d, normal, nb, na, power)
+                    let Some((r, transmitted)) =
+                        dielectric_transmitted(d, normal, incoming_v, nb, na, power)
                     else {
                         return false;
                     };
-                    for lane in 0..WIDTH {
-                        let n = hits[lane].normal;
-                        if !n.finite()
-                            || interfaces[lane].reflected.dot(n) * incoming[lane] > 1e-14
-                            || interfaces[lane]
-                                .transmitted
-                                .is_some_and(|t| t.dot(n) * incoming[lane] < -1e-14)
-                        {
-                            return false;
-                        }
-                    }
                     d = transmitted;
                     media = after;
-                    Some(interfaces)
+                    (transmitted.array(), r.array(), incoming, after)
                 }
                 Interaction::Mirror { .. } => {
-                    d = (d - normal * (F::splat(2.) * d.dot(normal))).unit();
-                    None
+                    let incoming_v = d.dot(normal);
+                    if !normal.0[0].finite()
+                        || !normal.0[1].finite()
+                        || !normal.0[2].finite()
+                        || !incoming_v.finite()
+                    {
+                        return false;
+                    }
+                    d = (d - normal * (F::splat(2.) * incoming_v)).unit();
+                    (d.array(), [0.; WIDTH], incoming_v.array(), media)
                 }
-                _ => None,
+                _ => ([V3::default(); WIDTH], [0.; WIDTH], [0.; WIDTH], media),
             };
+            let distances = t.array();
+            let points = point.array();
+            let locals = local.array();
+            let normals = normal.array();
             steps.push(std::array::from_fn(|lane| Step {
-                hit: hits[lane],
-                interface: interface.map(|r| r[lane]),
+                distance_mm: distances[lane],
+                point: points[lane],
+                local_point: locals[lane],
+                normal: normals[lane],
+                next_direction: next_d[lane],
+                reflectance: refl[lane],
+                incoming: inc[lane],
+                after_medium: after_media[lane],
             }));
             if matches!(
                 surface.spec.interaction,

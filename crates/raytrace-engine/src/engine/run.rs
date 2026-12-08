@@ -380,32 +380,64 @@ fn finish(
 fn preview_paths(scene: &PreparedScene, count: usize) -> Result<Vec<PathEvent>, EngineError> {
     let generator = scene.ray_generator()?;
     let n = generator.len().min(count);
-    let mut preview = Vec::with_capacity(n);
+    // Determine how many prefix rays each source contributes, matching the layer-by-layer order.
+    let mut per_source = vec![0usize; scene.spec.sources.len()];
+    let mut assigned = 0;
     let mut layer = 0;
-    while preview.len() < n {
-        let mut offset = 0;
-        for source in &scene.spec.sources {
+    while assigned < n {
+        for (i, source) in scene.spec.sources.iter().enumerate() {
             if layer < source.count {
-                let ray = generator
-                    .rays(offset + layer..offset + layer + 1)
-                    .next()
-                    .ok_or_else(|| {
-                        raytrace_core::Error::Internal("プレビューの光線を生成できません".into())
-                    })??;
-                preview.push(Ray {
-                    id: preview.len() as u64,
-                    ..ray
-                });
-            }
-            offset += source.count;
-            if preview.len() == n {
-                break;
+                per_source[i] += 1;
+                assigned += 1;
+                if assigned == n {
+                    break;
+                }
             }
         }
         layer += 1;
     }
+    let mut buckets: Vec<Vec<Ray>> = Vec::with_capacity(scene.spec.sources.len());
+    let mut offset = 0;
+    for (i, source) in scene.spec.sources.iter().enumerate() {
+        let take = per_source[i];
+        let rays = if take > 0 {
+            generator
+                .rays(offset..offset + take)
+                .collect::<raytrace_core::Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        buckets.push(rays);
+        offset += source.count;
+    }
+    let mut preview = Vec::with_capacity(n);
+    let mut layer = 0;
+    while preview.len() < n {
+        for bucket in &buckets {
+            if let Some(&ray) = bucket.get(layer) {
+                preview.push(Ray {
+                    id: preview.len() as u64,
+                    ..ray
+                });
+                if preview.len() == n {
+                    break;
+                }
+            }
+        }
+        layer += 1;
+    }
+    // Shrink detector maps to 1x1 so path previews do not allocate large detector grids.
+    // Heavy acceleration structures (MeshAccel, SurfaceIndex, PrecomputedOptics) share via Arc.
+    let mut light = scene.clone();
+    for &det_idx in &light.detector_surfaces {
+        if let Some(surface) = light.surfaces.get_mut(det_idx)
+            && let Interaction::Detector { pixels } = &mut surface.spec.interaction
+        {
+            *pixels = [1, 1];
+        }
+    }
     Ok(pipeline::trace_once(
-        scene,
+        &light,
         &Launch::from_rays(preview),
         TraceOptions {
             keep_terminals: false,

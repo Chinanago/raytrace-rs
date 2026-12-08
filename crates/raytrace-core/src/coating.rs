@@ -249,6 +249,166 @@ impl Coating {
     }
 }
 
+/// Precomputed coating table with `cos(angles_deg)` cached to avoid repeated trig per hit.
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedCoating {
+    front: PreparedCoatingModel,
+    back: Option<PreparedCoatingModel>,
+}
+
+#[derive(Clone, Debug)]
+enum PreparedCoatingModel {
+    Ideal {
+        reflectance: f64,
+        transmittance: f64,
+        tir_reflectance: f64,
+    },
+    Table {
+        wavelengths_um: Vec<f64>,
+        angles_deg: Vec<f64>,
+        cos_angles: Vec<f64>,
+        coefficients: Vec<[f64; 2]>,
+        low_index_angle: bool,
+        tir_reflectance: f64,
+    },
+}
+
+impl PreparedCoating {
+    pub(crate) fn new(coating: &Coating) -> Self {
+        Self {
+            front: PreparedCoatingModel::new(&coating.front),
+            back: coating.back.as_ref().map(PreparedCoatingModel::new),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn evaluate(
+        &self,
+        from_minus: bool,
+        wavelength: f64,
+        cos_incident: f64,
+        n_before: f64,
+        n_after: f64,
+        tir: bool,
+    ) -> [f64; 2] {
+        let model = if from_minus {
+            &self.front
+        } else {
+            self.back.as_ref().unwrap_or(&self.front)
+        };
+        model.evaluate(wavelength, cos_incident, n_before, n_after, tir)
+    }
+}
+
+impl PreparedCoatingModel {
+    fn new(model: &CoatingModel) -> Self {
+        match model {
+            CoatingModel::Ideal {
+                reflectance,
+                transmittance,
+                tir_reflectance,
+            } => Self::Ideal {
+                reflectance: *reflectance,
+                transmittance: *transmittance,
+                tir_reflectance: *tir_reflectance,
+            },
+            CoatingModel::Table {
+                wavelengths_um,
+                angles_deg,
+                coefficients,
+                low_index_angle,
+                tir_reflectance,
+            } => Self::Table {
+                wavelengths_um: wavelengths_um.clone(),
+                angles_deg: angles_deg.clone(),
+                cos_angles: angles_deg.iter().map(|a| a.to_radians().cos()).collect(),
+                coefficients: coefficients.clone(),
+                low_index_angle: *low_index_angle,
+                tir_reflectance: *tir_reflectance,
+            },
+        }
+    }
+
+    #[inline]
+    fn evaluate(
+        &self,
+        wavelength: f64,
+        cos_incident: f64,
+        n_before: f64,
+        n_after: f64,
+        tir: bool,
+    ) -> [f64; 2] {
+        match self {
+            Self::Ideal {
+                reflectance,
+                transmittance,
+                tir_reflectance,
+            } => {
+                if tir {
+                    [*tir_reflectance, 0.0]
+                } else {
+                    [*reflectance, transmittance.min(1.0 - reflectance)]
+                }
+            }
+            Self::Table {
+                wavelengths_um: waves,
+                angles_deg: angles,
+                cos_angles,
+                coefficients: data,
+                low_index_angle,
+                tir_reflectance,
+            } => {
+                if tir {
+                    return [*tir_reflectance, 0.0];
+                }
+                let cosine = if *low_index_angle && n_before > n_after {
+                    (1.0 - (n_before / n_after).powi(2) * (1.0 - cos_incident.powi(2)))
+                        .max(0.0)
+                        .sqrt()
+                } else {
+                    cos_incident.clamp(0.0, 1.0)
+                };
+                // `cos_angles` is strictly decreasing on [0, 90] deg. Fall back to `acos`
+                // only within 1e-13 of a table knot to preserve exact ULP boundary ties.
+                let mut ai = cos_angles
+                    .partition_point(|&c| c > cosine)
+                    .min(angles.len() - 1);
+                if (cosine - cos_angles[ai]).abs() < 1e-13
+                    || (ai > 0 && (cosine - cos_angles[ai - 1]).abs() < 1e-13)
+                {
+                    let angle = cosine.acos().to_degrees();
+                    ai = angles.partition_point(|a| *a < angle).min(angles.len() - 1);
+                }
+                let a0 = ai.saturating_sub(1);
+                let w = waves
+                    .partition_point(|w| *w < wavelength)
+                    .min(waves.len() - 1);
+                let w0 = w.saturating_sub(1);
+                let wt = if w == w0 {
+                    0.0
+                } else {
+                    (wavelength - waves[w0]) / (waves[w] - waves[w0])
+                };
+                let at = if ai == a0 {
+                    0.0
+                } else {
+                    let c0 = cos_angles[a0];
+                    ((cosine - c0) / (cos_angles[ai] - c0)).clamp(0.0, 1.0)
+                };
+                let mut rt = std::array::from_fn(|k| {
+                    let row = |a: usize| {
+                        data[a * waves.len() + w0][k] * (1.0 - wt)
+                            + data[a * waves.len() + w][k] * wt
+                    };
+                    row(a0) * (1.0 - at) + row(ai) * at
+                });
+                rt[1] = rt[1].min(1.0 - rt[0]);
+                rt
+            }
+        }
+    }
+}
+
 fn number(s: &str) -> Result<f64> {
     let v: f64 = s
         .replace(['d', 'D'], "E")

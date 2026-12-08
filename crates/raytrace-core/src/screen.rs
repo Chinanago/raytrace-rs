@@ -76,6 +76,27 @@ pub struct ScreenAnalysis {
     pub x_profile: Option<Profile>,
     pub y_profile: Option<Profile>,
 }
+fn validate_detector(map: &DetectorMap) -> Result<[f64; 2]> {
+    let [nx, ny] = map.pixels;
+    if nx == 0
+        || ny == 0
+        || nx.checked_mul(ny) != Some(map.weights.len())
+        || map
+            .half_extent_mm
+            .iter()
+            .any(|v| !v.is_finite() || *v <= 0.0)
+        || map.weights.iter().any(|v| !v.is_finite() || *v < 0.0)
+    {
+        return Err(crate::Error::InvalidScene(
+            "スクリーンの画素データが不正です".into(),
+        ));
+    }
+    Ok([
+        2.0 * map.half_extent_mm[0] / nx as f64,
+        2.0 * map.half_extent_mm[1] / ny as f64,
+    ])
+}
+
 impl ScreenAnalysis {
     /// FWHM uses the X/Y slices through the first global-maximum pixel (row-major).
     /// Crossings are linearly interpolated between pixel centres around that lobe.
@@ -87,23 +108,7 @@ impl ScreenAnalysis {
     /// Half-maximum is relative to each selected slice's own maximum.
     pub fn at(map: &DetectorMap, cursor: Option<[f64; 2]>) -> Result<Self> {
         let [nx, ny] = map.pixels;
-        if nx == 0
-            || ny == 0
-            || nx.checked_mul(ny) != Some(map.weights.len())
-            || map
-                .half_extent_mm
-                .iter()
-                .any(|v| !v.is_finite() || *v <= 0.0)
-            || map.weights.iter().any(|v| !v.is_finite() || *v < 0.0)
-        {
-            return Err(crate::Error::InvalidScene(
-                "スクリーンの画素データが不正です".into(),
-            ));
-        }
-        let pixel_pitch_mm = [
-            2.0 * map.half_extent_mm[0] / nx as f64,
-            2.0 * map.half_extent_mm[1] / ny as f64,
-        ];
+        let pixel_pitch_mm = validate_detector(map)?;
         let mut peak_weight = 0.0;
         let mut peak_pixel = None;
         for (i, &weight) in map.weights.iter().enumerate() {
@@ -190,7 +195,7 @@ pub struct RoiIntegral {
 }
 impl ScreenRoi {
     pub fn integrate(&self, map: &DetectorMap, reference: f64) -> Result<RoiIntegral> {
-        let a = ScreenAnalysis::from_detector(map)?;
+        let [dx, dy] = validate_detector(map)?;
         if !reference.is_finite()
             || reference <= 0.
             || (0..2).any(|i| {
@@ -208,14 +213,31 @@ impl ScreenRoi {
         let high =
             std::array::from_fn::<_, 2, _>(|i| self.maximum_mm[i].min(map.half_extent_mm[i]));
         let area = (high[0] - low[0]).max(0.) * (high[1] - low[1]).max(0.);
-        let [dx, dy] = a.pixel_pitch_mm;
         let mut power = 0.;
-        for (i, w) in map.weights.iter().enumerate() {
-            let x = -map.half_extent_mm[0] + (i % map.pixels[0]) as f64 * dx;
-            let y = -map.half_extent_mm[1] + (i / map.pixels[0]) as f64 * dy;
-            power += w * ((x + dx).min(high[0]) - x.max(low[0])).max(0.) / dx
-                * ((y + dy).min(high[1]) - y.max(low[1])).max(0.)
-                / dy;
+        if area > 0. {
+            let [nx, ny] = map.pixels;
+            let [hx, hy] = map.half_extent_mm;
+            let x_start =
+                (((low[0] + hx) / dx).floor() as isize - 1).clamp(0, nx as isize) as usize;
+            let x_end = (((high[0] + hx) / dx).ceil() as isize + 1).clamp(0, nx as isize) as usize;
+            let y_start =
+                (((low[1] + hy) / dy).floor() as isize - 1).clamp(0, ny as isize) as usize;
+            let y_end = (((high[1] + hy) / dy).ceil() as isize + 1).clamp(0, ny as isize) as usize;
+            for py in y_start..y_end {
+                let y = -hy + py as f64 * dy;
+                let fy = ((y + dy).min(high[1]) - y.max(low[1])).max(0.);
+                if fy == 0. {
+                    continue;
+                }
+                let row = py * nx;
+                for px in x_start..x_end {
+                    let x = -hx + px as f64 * dx;
+                    let fx = ((x + dx).min(high[0]) - x.max(low[0])).max(0.);
+                    if fx > 0. {
+                        power += map.weights[row + px] * fx / dx * fy / dy;
+                    }
+                }
+            }
         }
         let percent = 100. * power / reference;
         Ok(RoiIntegral {

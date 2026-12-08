@@ -1,4 +1,3 @@
-use crate::acceleration::SurfaceIndex;
 use crate::model::{Mode, PreparedScene, Ray};
 use crate::{Error, Result};
 use rayon::prelude::*;
@@ -6,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 mod interaction;
-mod optics;
+pub(crate) mod optics;
 mod queue;
 mod report;
 
@@ -129,7 +128,7 @@ fn trace_mode<I: Iterator<Item = Result<Ray>>, const SEQUENTIAL: bool, const PAC
     let surface_index = if SEQUENTIAL {
         None
     } else {
-        SurfaceIndex::new(&scene.surfaces)
+        scene.surface_index.as_deref()
     };
     // Fixed indexed chunks give a fixed reduction order independent of worker count.
     // At most 32 dense detector-map copies exist, including the final reduction.
@@ -147,20 +146,25 @@ fn trace_mode<I: Iterator<Item = Result<Ray>>, const SEQUENTIAL: bool, const PAC
                 } else {
                     Mode::NonSequential
                 }),
-                surface_index: surface_index.as_ref(),
+                surface_index,
             };
             let mut completed = 0;
             // Keep the original tight loop for NSC, unsupported shapes and CPUs
             // without AVX2. There is no packet gather/replay cost on this path.
             if packet_plan.is_none() {
                 for (position, ray) in chunk.enumerate() {
-                    if control.is_some_and(|c| c.cancel.load(Ordering::Relaxed)) {
+                    if (position & 255) == 0
+                        && control.is_some_and(|c| c.cancel.load(Ordering::Relaxed))
+                    {
                         return Ok(None);
                     }
                     let ray = ray?;
                     let record_paths =
                         ((chunk_index * chunk_size + position) as u64) < options.path_launch_count;
-                    let optics = cache.get(scene, ray.wavelength_um, ray.id)?;
+                    let optics = match scene.optics_table.get(ray.wavelength_um) {
+                        Some(precomputed) => precomputed,
+                        None => cache.get(scene, ray.wavelength_um, ray.id)?,
+                    };
                     trace_one::<SEQUENTIAL, false>(
                         scene,
                         ray,
@@ -191,7 +195,9 @@ fn trace_mode<I: Iterator<Item = Result<Ray>>, const SEQUENTIAL: bool, const PAC
             let mut scalar_cooldown: usize = 0;
             let mut cooldown_window: usize = 256;
             while let Some((position, ray)) = chunk.next() {
-                if control.is_some_and(|c| c.cancel.load(Ordering::Relaxed)) {
+                if (position & 255) == 0
+                    && control.is_some_and(|c| c.cancel.load(Ordering::Relaxed))
+                {
                     return Ok(None);
                 }
                 let ray = ray?;
@@ -199,7 +205,10 @@ fn trace_mode<I: Iterator<Item = Result<Ray>>, const SEQUENTIAL: bool, const PAC
                     // No SoA gather or packet bookkeeping in an incoherent run.
                     let record_paths =
                         ((chunk_index * chunk_size + position) as u64) < options.path_launch_count;
-                    let optics = cache.get(scene, ray.wavelength_um, ray.id)?;
+                    let optics = match scene.optics_table.get(ray.wavelength_um) {
+                        Some(precomputed) => precomputed,
+                        None => cache.get(scene, ray.wavelength_um, ray.id)?,
+                    };
                     trace_one::<SEQUENTIAL, false>(
                         scene,
                         ray,
@@ -233,18 +242,39 @@ fn trace_mode<I: Iterator<Item = Result<Ray>>, const SEQUENTIAL: bool, const PAC
                 let mixed = launches[..count]
                     .iter()
                     .any(|r| r.wavelength_um.to_bits() != ray.wavelength_um.to_bits());
-                let prepared_optics = count == crate::packet::WIDTH && mixed;
+                // Prefer zero-copy immutable references from the precomputed source table.
+                let mut precomputed_lanes: [Option<&[(f64, f64)]>; crate::packet::WIDTH] =
+                    [None; crate::packet::WIDTH];
+                let mut all_precomputed = true;
+                if mixed {
+                    for lane in 0..count {
+                        let found = scene.optics_table.get(launches[lane].wavelength_um);
+                        precomputed_lanes[lane] = found;
+                        all_precomputed &= found.is_some();
+                    }
+                } else {
+                    let found = scene.optics_table.get(ray.wavelength_um);
+                    all_precomputed = found.is_some();
+                    precomputed_lanes = [found; crate::packet::WIDTH];
+                }
+                let mut prepared_copied = false;
                 let cached = if let Some(plan) = &packet_plan {
                     if count == crate::packet::WIDTH {
-                        if mixed {
+                        if let [Some(a), Some(b), Some(c), Some(d)] = precomputed_lanes {
+                            plan.build(scene, &launches, [a, b, c, d], &mut packet_steps)
+                        } else if mixed {
                             for (launch, material) in launches.iter().zip(&mut packet_optics) {
                                 material.clear();
-                                material.extend_from_slice(cache.get(
-                                    scene,
-                                    launch.wavelength_um,
-                                    launch.id,
-                                )?);
+                                material.extend_from_slice(
+                                    match scene.optics_table.get(launch.wavelength_um) {
+                                        Some(o) => o,
+                                        None => {
+                                            cache.get(scene, launch.wavelength_um, launch.id)?
+                                        }
+                                    },
+                                );
                             }
+                            prepared_copied = true;
                             plan.build(
                                 scene,
                                 &launches,
@@ -282,45 +312,82 @@ fn trace_mode<I: Iterator<Item = Result<Ray>>, const SEQUENTIAL: bool, const PAC
                         }
                     }
                 }
-                for (lane, ray) in launches[..count].iter().copied().enumerate() {
-                    if control.is_some_and(|c| c.cancel.load(Ordering::Relaxed)) {
-                        return Ok(None);
+                if !mixed && !all_precomputed {
+                    let optics = cache.get(scene, ray.wavelength_um, ray.id)?;
+                    for (lane, ray) in launches[..count].iter().copied().enumerate() {
+                        let record_paths = ((chunk_index * chunk_size + position + lane) as u64)
+                            < options.path_launch_count;
+                        if cached {
+                            trace_one::<SEQUENTIAL, true>(
+                                scene,
+                                ray,
+                                &mut report,
+                                options,
+                                record_paths,
+                                optics,
+                                &mut traversal,
+                                Some((&packet_steps, lane)),
+                            )?;
+                        } else {
+                            trace_one::<SEQUENTIAL, false>(
+                                scene,
+                                ray,
+                                &mut report,
+                                options,
+                                record_paths,
+                                optics,
+                                &mut traversal,
+                                None,
+                            )?;
+                        }
+                        if let Some(c) = control {
+                            completed += 1;
+                            if completed == 256 {
+                                c.completed.fetch_add(completed, Ordering::Relaxed);
+                                completed = 0;
+                            }
+                        }
                     }
-                    let record_paths = ((chunk_index * chunk_size + position + lane) as u64)
-                        < options.path_launch_count;
-                    let optics = if prepared_optics {
-                        &packet_optics[lane]
-                    } else {
-                        cache.get(scene, ray.wavelength_um, ray.id)?
-                    };
-                    if cached {
-                        trace_one::<SEQUENTIAL, true>(
-                            scene,
-                            ray,
-                            &mut report,
-                            options,
-                            record_paths,
-                            optics,
-                            &mut traversal,
-                            Some((&packet_steps, lane)),
-                        )?;
-                    } else {
-                        trace_one::<SEQUENTIAL, false>(
-                            scene,
-                            ray,
-                            &mut report,
-                            options,
-                            record_paths,
-                            optics,
-                            &mut traversal,
-                            None,
-                        )?;
-                    }
-                    if let Some(c) = control {
-                        completed += 1;
-                        if completed == 256 {
-                            c.completed.fetch_add(completed, Ordering::Relaxed);
-                            completed = 0;
+                } else {
+                    for (lane, ray) in launches[..count].iter().copied().enumerate() {
+                        let record_paths = ((chunk_index * chunk_size + position + lane) as u64)
+                            < options.path_launch_count;
+                        let optics = if let Some(o) = precomputed_lanes[lane] {
+                            o
+                        } else if prepared_copied {
+                            &packet_optics[lane]
+                        } else {
+                            cache.get(scene, ray.wavelength_um, ray.id)?
+                        };
+                        if cached {
+                            trace_one::<SEQUENTIAL, true>(
+                                scene,
+                                ray,
+                                &mut report,
+                                options,
+                                record_paths,
+                                optics,
+                                &mut traversal,
+                                Some((&packet_steps, lane)),
+                            )?;
+                        } else {
+                            trace_one::<SEQUENTIAL, false>(
+                                scene,
+                                ray,
+                                &mut report,
+                                options,
+                                record_paths,
+                                optics,
+                                &mut traversal,
+                                None,
+                            )?;
+                        }
+                        if let Some(c) = control {
+                            completed += 1;
+                            if completed == 256 {
+                                c.completed.fetch_add(completed, Ordering::Relaxed);
+                                completed = 0;
+                            }
                         }
                     }
                 }
@@ -331,13 +398,53 @@ fn trace_mode<I: Iterator<Item = Result<Ray>>, const SEQUENTIAL: bool, const PAC
             Ok(Some(report))
         })
         .collect();
-    let mut report = Some(Report::new(scene)?);
     // Inspect every chunk in launch order so the earliest generation error wins.
+    let mut completed_reports = Vec::with_capacity(reports.len());
+    let mut cancelled = false;
     for next in reports {
-        let next = next?;
-        report = report.zip(next).map(|(a, b)| a.merge(b));
+        match next? {
+            Some(r) => completed_reports.push(r),
+            None => cancelled = true,
+        }
     }
-    Ok(report)
+    if cancelled {
+        return Ok(None);
+    }
+    let mut iter = completed_reports.into_iter();
+    let Some(mut first) = iter.next() else {
+        return Ok(Some(Report::new(scene)?));
+    };
+    let rest: Vec<Report> = iter.collect();
+    if rest.is_empty() {
+        return Ok(Some(first));
+    }
+    let total_detector_pixels: usize = first.detectors.iter().map(|d| d.weights.len()).sum();
+    if total_detector_pixels >= 65_536 {
+        // Merge detector maps in parallel stripes while preserving exact chunk order per pixel.
+        for (det_idx, det) in first.detectors.iter_mut().enumerate() {
+            det.weights
+                .par_chunks_mut(4096)
+                .enumerate()
+                .for_each(|(stripe, dst)| {
+                    let base = stripe * 4096;
+                    for other in &rest {
+                        let src = &other.detectors[det_idx].weights[base..base + dst.len()];
+                        for (a, &b) in dst.iter_mut().zip(src) {
+                            *a += b;
+                        }
+                    }
+                });
+        }
+        for other in rest {
+            first = first.merge_without_detectors(other);
+        }
+        Ok(Some(first))
+    } else {
+        for other in rest {
+            first = first.merge(other);
+        }
+        Ok(Some(first))
+    }
 }
 
 #[cfg(test)]

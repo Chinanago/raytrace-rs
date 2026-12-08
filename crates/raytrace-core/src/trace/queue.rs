@@ -37,19 +37,27 @@ impl Ord for WeightedWork {
 }
 pub(super) enum WorkQueue {
     Sequential(Option<Work>),
-    NonSequential(std::collections::BinaryHeap<WeightedWork>, u64),
+    NonSequential {
+        next: Option<WeightedWork>,
+        heap: std::collections::BinaryHeap<WeightedWork>,
+        order: u64,
+    },
 }
 impl WorkQueue {
     pub(super) fn new(mode: Mode) -> Self {
         if mode == Mode::Sequential {
             Self::Sequential(None)
         } else {
-            Self::NonSequential(std::collections::BinaryHeap::new(), 0)
+            Self::NonSequential {
+                next: None,
+                heap: std::collections::BinaryHeap::new(),
+                order: 0,
+            }
         }
     }
     pub(super) fn start(&mut self, first: Work) -> crate::Result<()> {
-        if let Self::NonSequential(q, order) = self {
-            if !q.is_empty() {
+        if let Self::NonSequential { next, heap, order } = self {
+            if next.is_some() || !heap.is_empty() {
                 return Err(crate::Error::Internal(
                     "追跡キューに未処理の光線が残っています".into(),
                 ));
@@ -66,12 +74,23 @@ impl WorkQueue {
                 }
                 *q = Some(work);
             }
-            Self::NonSequential(q, order) => {
-                q.push(WeightedWork {
+            Self::NonSequential { next, heap, order } => {
+                let item = WeightedWork {
                     work,
                     order: *order,
-                });
+                };
                 *order += 1;
+                match next {
+                    None => *next = Some(item),
+                    Some(current) => {
+                        if item > *current {
+                            let displaced = std::mem::replace(current, item);
+                            heap.push(displaced);
+                        } else {
+                            heap.push(item);
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -79,7 +98,13 @@ impl WorkQueue {
     pub(super) fn pop(&mut self) -> Option<Work> {
         match self {
             Self::Sequential(q) => q.take(),
-            Self::NonSequential(q, _) => q.pop().map(|w| w.work),
+            Self::NonSequential { next, heap, .. } => match (next.as_ref(), heap.peek()) {
+                (Some(n), Some(h)) if n >= h => next.take().map(|w| w.work),
+                (Some(_), Some(_)) => heap.pop().map(|w| w.work),
+                (Some(_), None) => next.take().map(|w| w.work),
+                (None, Some(_)) => heap.pop().map(|w| w.work),
+                (None, None) => None,
+            },
         }
     }
 }

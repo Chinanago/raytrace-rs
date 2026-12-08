@@ -75,56 +75,75 @@ pub(super) fn trace_one<const SEQUENTIAL: bool, const CACHED: bool>(
             );
             continue;
         }
-        let selection = if SEQUENTIAL {
+        let (index, hit) = if SEQUENTIAL && CACHED {
             match scene.surfaces.get(next_surface) {
-                Some(s) => (if CACHED {
+                Some(_) => {
                     let (steps, lane) = packet.ok_or_else(missing_packet)?;
-                    Ok(steps[next_surface][lane].hit)
-                } else {
-                    intersect_ordered(s, ray.position_mm, ray.direction)
-                })
-                .map(|h| Some((next_surface, h)))
-                .map_err(|e| (e, Some(next_surface))),
-                None => Ok(None),
+                    let step = &steps[next_surface][lane];
+                    (
+                        next_surface,
+                        crate::geometry::Hit {
+                            distance_mm: step.distance_mm,
+                            point: step.point,
+                            normal: step.normal,
+                            geometric_normal: step.normal,
+                            local_point: step.local_point,
+                        },
+                    )
+                }
+                None => {
+                    report.budget.escaped += ray.weight;
+                    report.terminal(ray, "escaped", None, depth, options.keep_terminals);
+                    continue;
+                }
             }
         } else {
-            crate::acceleration::nearest(
-                &scene.surfaces,
-                traversal.surface_index,
-                ray.position_mm,
-                ray.direction,
-            )
-        };
-        let (index, hit) = match selection {
-            Ok(Some(value)) => value,
-            Ok(None) => {
-                report.budget.escaped += ray.weight;
-                report.terminal(ray, "escaped", None, depth, options.keep_terminals);
-                continue;
-            }
-            Err((Miss::Geometry, _)) => {
-                report.budget.geometric_miss += ray.weight;
-                report.surfaces[next_surface].geometric_miss_weight += ray.weight;
-                report.terminal(
-                    ray,
-                    "geometric_miss",
-                    Some(next_surface),
-                    depth,
-                    options.keep_terminals,
-                );
-                continue;
-            }
-            Err((Miss::Numerical, surface)) => {
-                report.budget.numerical_failure += ray.weight;
-                report.diagnose(ray, "numerical_failure", surface, depth, None, None);
-                report.terminal(
-                    ray,
-                    "numerical_failure",
-                    surface,
-                    depth,
-                    options.keep_terminals,
-                );
-                continue;
+            let selection = if SEQUENTIAL {
+                match scene.surfaces.get(next_surface) {
+                    Some(s) => intersect_ordered(s, ray.position_mm, ray.direction)
+                        .map(|h| Some((next_surface, h)))
+                        .map_err(|e| (e, Some(next_surface))),
+                    None => Ok(None),
+                }
+            } else {
+                crate::acceleration::nearest(
+                    &scene.surfaces,
+                    traversal.surface_index,
+                    ray.position_mm,
+                    ray.direction,
+                )
+            };
+            match selection {
+                Ok(Some(value)) => value,
+                Ok(None) => {
+                    report.budget.escaped += ray.weight;
+                    report.terminal(ray, "escaped", None, depth, options.keep_terminals);
+                    continue;
+                }
+                Err((Miss::Geometry, _)) => {
+                    report.budget.geometric_miss += ray.weight;
+                    report.surfaces[next_surface].geometric_miss_weight += ray.weight;
+                    report.terminal(
+                        ray,
+                        "geometric_miss",
+                        Some(next_surface),
+                        depth,
+                        options.keep_terminals,
+                    );
+                    continue;
+                }
+                Err((Miss::Numerical, surface)) => {
+                    report.budget.numerical_failure += ray.weight;
+                    report.diagnose(ray, "numerical_failure", surface, depth, None, None);
+                    report.terminal(
+                        ray,
+                        "numerical_failure",
+                        surface,
+                        depth,
+                        options.keep_terminals,
+                    );
+                    continue;
+                }
             }
         };
         events += 1;
@@ -189,33 +208,53 @@ pub(super) fn trace_one<const SEQUENTIAL: bool, const CACHED: bool>(
                 );
             }
             Interaction::Mirror { reflectance } => {
-                let mut normal = hit.normal;
-                if !normal.finite()
-                    || ray.direction.dot(normal) * ray.direction.dot(hit.geometric_normal) < 0.
-                    || (ray.direction.dot(hit.geometric_normal)
-                        - 2. * ray.direction.dot(normal) * normal.dot(hit.geometric_normal))
-                        * ray.direction.dot(hit.geometric_normal)
-                        > 1e-14
-                {
-                    normal = hit.geometric_normal;
-                    report.surfaces[index].normal_fallbacks += 1;
-                }
-                let reflectance = surface.spec.coating.as_ref().map_or(reflectance, |c| {
-                    c.side(ray.direction.dot(hit.geometric_normal) > 0.0)
-                        .evaluate(
+                let (reflectance, next_direction) = if CACHED {
+                    let (steps, lane) = packet.ok_or_else(missing_packet)?;
+                    let step = &steps[index][lane];
+                    let r = surface.coating.as_ref().map_or(reflectance, |c| {
+                        c.evaluate(
+                            step.incoming > 0.0,
+                            ray.wavelength_um,
+                            step.incoming.abs(),
+                            n_before,
+                            n_before,
+                            false,
+                        )[0]
+                    });
+                    (r, step.next_direction)
+                } else {
+                    let mut normal = hit.normal;
+                    if !normal.finite()
+                        || ray.direction.dot(normal) * ray.direction.dot(hit.geometric_normal) < 0.
+                        || (ray.direction.dot(hit.geometric_normal)
+                            - 2. * ray.direction.dot(normal) * normal.dot(hit.geometric_normal))
+                            * ray.direction.dot(hit.geometric_normal)
+                            > 1e-14
+                    {
+                        normal = hit.geometric_normal;
+                        report.surfaces[index].normal_fallbacks += 1;
+                    }
+                    let r = surface.coating.as_ref().map_or(reflectance, |c| {
+                        c.evaluate(
+                            ray.direction.dot(hit.geometric_normal) > 0.0,
                             ray.wavelength_um,
                             ray.direction.dot(normal).abs(),
                             n_before,
                             n_before,
                             false,
                         )[0]
-                });
+                    });
+                    (
+                        r,
+                        (ray.direction - normal * (2.0 * ray.direction.dot(normal))).unit(),
+                    )
+                };
                 let absorbed = ray.weight * (1.0 - reflectance);
                 report.budget.surface_absorbed += absorbed;
                 report.surfaces[index].absorbed_weight += absorbed;
                 report.surfaces[index].reflected_weight += ray.weight * reflectance;
                 ray.weight *= reflectance;
-                ray.direction = (ray.direction - normal * (2.0 * ray.direction.dot(normal))).unit();
+                ray.direction = next_direction;
                 stack.push(Work {
                     ray,
                     next_surface: index + 1,
@@ -227,7 +266,50 @@ pub(super) fn trace_one<const SEQUENTIAL: bool, const CACHED: bool>(
                 plus_medium,
                 reflectance,
             } => {
-                let (expected, after) = if ray.direction.dot(hit.geometric_normal) > 0.0 {
+                if CACHED {
+                    let (steps, lane) = packet.ok_or_else(missing_packet)?;
+                    let step = &steps[index][lane];
+                    let after = step.after_medium;
+                    let (reflected_weight, transmitted_weight) = if let Some(c) = &surface.coating {
+                        let n_after = optics[after].0;
+                        let [r, t] = c.evaluate(
+                            step.incoming > 0.0,
+                            ray.wavelength_um,
+                            step.incoming.abs(),
+                            n_before,
+                            n_after,
+                            false,
+                        );
+                        let rw = ray.weight * r;
+                        let tw = (ray.weight * t).min(ray.weight - rw);
+                        let absorbed = (ray.weight - rw - tw).max(0.0);
+                        report.budget.surface_absorbed += absorbed;
+                        report.surfaces[index].absorbed_weight += absorbed;
+                        (rw, tw)
+                    } else {
+                        let r = reflectance.unwrap_or(step.reflectance);
+                        let rw = ray.weight * r;
+                        (rw, ray.weight - rw)
+                    };
+                    report.surfaces[index].reflected_weight += reflected_weight;
+                    report.surfaces[index].transmitted_weight += transmitted_weight;
+                    report.budget.sequential_reflection_not_followed += reflected_weight;
+                    if transmitted_weight > 0.0 {
+                        stack.push(Work {
+                            ray: Ray {
+                                direction: step.next_direction,
+                                medium: after,
+                                weight: transmitted_weight,
+                                ..ray
+                            },
+                            next_surface: index + 1,
+                            depth: depth + 1,
+                        })?;
+                    }
+                    continue;
+                }
+                let incoming = ray.direction.dot(hit.geometric_normal);
+                let (expected, after) = if incoming > 0.0 {
                     (minus_medium, plus_medium)
                 } else {
                     (plus_medium, minus_medium)
@@ -263,21 +345,13 @@ pub(super) fn trace_one<const SEQUENTIAL: bool, const CACHED: bool>(
                 } else {
                     reflectance
                 };
-                let mut result = if CACHED {
-                    let (steps, lane) = packet.ok_or_else(missing_packet)?;
-                    steps[index][lane].interface.ok_or_else(|| {
-                        crate::Error::Internal("キャッシュされた誘電体界面がありません".into())
-                    })?
-                } else {
-                    dielectric_with_reflectance(
-                        ray.direction,
-                        normal,
-                        n_before,
-                        n_after,
-                        bare_power,
-                    )
-                };
-                let incoming = ray.direction.dot(hit.geometric_normal);
+                let mut result = dielectric_with_reflectance(
+                    ray.direction,
+                    normal,
+                    n_before,
+                    n_after,
+                    bare_power,
+                );
                 if !normal.finite()
                     || ray.direction.dot(normal) * incoming < 0.
                     || result.reflected.dot(hit.geometric_normal) * incoming > 1e-14
@@ -301,9 +375,9 @@ pub(super) fn trace_one<const SEQUENTIAL: bool, const CACHED: bool>(
                     reflectance.unwrap_or(result.reflectance)
                 };
                 let reflected_weight = ray.weight * r;
-                let (reflected_weight, transmitted_weight) = if let Some(c) = &surface.spec.coating
-                {
-                    let [r, t] = c.side(incoming > 0.0).evaluate(
+                let (reflected_weight, transmitted_weight) = if let Some(c) = &surface.coating {
+                    let [r, t] = c.evaluate(
+                        incoming > 0.0,
                         ray.wavelength_um,
                         ray.direction.dot(normal).abs(),
                         n_before,

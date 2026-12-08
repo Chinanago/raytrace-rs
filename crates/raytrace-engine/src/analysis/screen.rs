@@ -130,6 +130,7 @@ impl Analysis for Screen {
                 .as_ref()
                 .map(|p| ScreenSlice::of(p, settings.include_profiles))
         };
+        let received_weight = pipeline::received_weight(map);
         Ok(ScreenOutput {
             detector: index,
             name: map.name.clone(),
@@ -137,8 +138,8 @@ impl Analysis for Screen {
             pixel_pitch_mm: analysis.pixel_pitch_mm,
             half_extent_mm: map.half_extent_mm,
             reference_weight: reference,
-            received_weight: pipeline::received_weight(map),
-            received_percent_of_reference: pipeline::received_percent(map, reference),
+            received_weight,
+            received_percent_of_reference: 100.0 * received_weight / reference,
             peak_weight: analysis.peak_weight,
             peak_percent_of_reference: 100.0 * analysis.peak_weight / reference,
             peak_pixel: analysis.peak_pixel,

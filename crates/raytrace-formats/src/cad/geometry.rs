@@ -53,8 +53,7 @@ impl Transform {
             ..inverse
         })
     }
-    pub fn normal(&self, n: V3) -> Result<V3> {
-        let inverse = self.inverse()?;
+    pub fn normal_with_inverse(inverse: &Self, n: V3) -> Result<V3> {
         unit(V3(inverse.axes.map(|a| a.dot(n))))
     }
 }
@@ -239,7 +238,7 @@ pub(super) enum Surface {
         major: f64,
         minor: f64,
     },
-    Spline(nurbs::Surface, Vec<([f64; 2], V3)>),
+    Spline(nurbs::Surface, Vec<([f64; 2], V3)>, f64),
 }
 impl Surface {
     pub fn sample(&self, uv: [f64; 2]) -> (V3, V3, V3) {
@@ -309,7 +308,7 @@ impl Surface {
                     f.vector(V3([-q * sv * c, -q * sv * s, q * cv])),
                 )
             }
-            Self::Spline(s, _) => {
+            Self::Spline(s, _, _) => {
                 let ranges = [s.u.range(), s.v.range()];
                 let uv = std::array::from_fn(|i| {
                     if s.closed[i] && (uv[i] < ranges[i][0] || uv[i] > ranges[i][1]) {
@@ -324,7 +323,31 @@ impl Surface {
         }
     }
     pub fn point(&self, uv: [f64; 2]) -> V3 {
+        if let Self::Spline(s, _, _) = self {
+            let ranges = [s.u.range(), s.v.range()];
+            let uv = std::array::from_fn(|i| {
+                if s.closed[i] && (uv[i] < ranges[i][0] || uv[i] > ranges[i][1]) {
+                    ranges[i][0] + (uv[i] - ranges[i][0]).rem_euclid(ranges[i][1] - ranges[i][0])
+                } else {
+                    uv[i]
+                }
+            });
+            return s.evaluate_point(uv);
+        }
         self.sample(uv).0
+    }
+    pub fn point_and_normal(&self, uv: [f64; 2]) -> Result<(V3, V3)> {
+        match self {
+            Self::Sphere { frame, radius: _ } | Self::SpherePatch { frame, radius: _ } => {
+                let p = self.point(uv);
+                Ok((p, unit(p - frame.origin)?))
+            }
+            _ => {
+                let (p, du, dv) = self.sample(uv);
+                let n = self.normal_from_derivatives(uv, du, dv)?;
+                Ok((p, n))
+            }
+        }
     }
     pub fn normal(&self, uv: [f64; 2]) -> Result<V3> {
         match self {
@@ -333,49 +356,47 @@ impl Surface {
             }
             _ => {
                 let (_, du, dv) = self.sample(uv);
-                let singular = if let Self::Spline(s, _) = self {
-                    let scale = s
-                        .points
-                        .iter()
-                        .map(|p| (*p - s.points[0]).norm())
-                        .fold(0., f64::max);
-                    let ur = s.u.range();
-                    let vr = s.v.range();
-                    du.norm() < scale / (ur[1] - ur[0]) * 1e-9
-                        || dv.norm() < scale / (vr[1] - vr[0]) * 1e-9
-                } else {
-                    false
-                };
-                if !singular && let Ok(n) = unit(du.cross(dv)) {
-                    return Ok(n);
-                }
-                if let Self::Spline(s, _) = self {
-                    let ranges = [s.u.range(), s.v.range()];
-                    for axis in 0..2 {
-                        let [a, b] = ranges[axis];
-                        let mut q = uv;
-                        q[axis] = if (uv[axis] - a).abs() < (uv[axis] - b).abs() {
-                            a + (b - a) * 1e-6
-                        } else {
-                            b - (b - a) * 1e-6
-                        };
-                        let (_, du, dv) = self.sample(q);
-                        if let Ok(n) = unit(du.cross(dv)) {
-                            return Ok(n);
-                        }
-                    }
-                }
-                Err(crate::Error::step(
-                    "STEP: 曲面の法線が退化しています".into(),
-                ))
+                self.normal_from_derivatives(uv, du, dv)
             }
         }
+    }
+    fn normal_from_derivatives(&self, uv: [f64; 2], du: V3, dv: V3) -> Result<V3> {
+        let singular = if let Self::Spline(s, _, scale) = self {
+            let ur = s.u.range();
+            let vr = s.v.range();
+            du.norm() < *scale / (ur[1] - ur[0]) * 1e-9
+                || dv.norm() < *scale / (vr[1] - vr[0]) * 1e-9
+        } else {
+            false
+        };
+        if !singular && let Ok(n) = unit(du.cross(dv)) {
+            return Ok(n);
+        }
+        if let Self::Spline(s, _, _) = self {
+            let ranges = [s.u.range(), s.v.range()];
+            for axis in 0..2 {
+                let [a, b] = ranges[axis];
+                let mut q = uv;
+                q[axis] = if (uv[axis] - a).abs() < (uv[axis] - b).abs() {
+                    a + (b - a) * 1e-6
+                } else {
+                    b - (b - a) * 1e-6
+                };
+                let (_, du, dv) = self.sample(q);
+                if let Ok(n) = unit(du.cross(dv)) {
+                    return Ok(n);
+                }
+            }
+        }
+        Err(crate::Error::step(
+            "STEP: 曲面の法線が退化しています".into(),
+        ))
     }
     pub fn periods(&self) -> [Option<f64>; 2] {
         match self {
             Self::Cylinder { .. } | Self::Cone { .. } | Self::Sphere { .. } => [Some(TAU), None],
             Self::Torus { .. } => [Some(TAU), Some(TAU)],
-            Self::Spline(s, _) => std::array::from_fn(|i| {
+            Self::Spline(s, _, _) => std::array::from_fn(|i| {
                 if s.closed[i] {
                     let r = if i == 0 { s.u.range() } else { s.v.range() };
                     Some(r[1] - r[0])
@@ -464,7 +485,7 @@ impl Surface {
                     q.0[2].atan2(q.0[0].hypot(q.0[1]) - major),
                 ]
             }
-            Self::Spline(s, grid) => {
+            Self::Spline(s, grid, _) => {
                 let ranges = [s.u.range(), s.v.range()];
                 let mut best = ([ranges[0][0], ranges[1][0]], f64::INFINITY);
                 if let Some(seed) = seed {
@@ -495,7 +516,7 @@ impl Surface {
                 best.0
             }
         };
-        if let Self::Spline(s, _) = self {
+        if let Self::Spline(s, _, _) = self {
             for (i, range) in [s.u.range(), s.v.range()].into_iter().enumerate() {
                 for endpoint in range {
                     if (uv[i] - endpoint).abs() < (range[1] - range[0]) * 1e-9 {
@@ -841,10 +862,15 @@ fn spline_surface(s: nurbs::Surface) -> Surface {
             .chain(near_v)
         {
             let uv = [u, v];
-            grid.push((uv, s.evaluate(uv).0));
+            grid.push((uv, s.evaluate_point(uv)));
         }
     }
-    Surface::Spline(s, grid)
+    let scale = s
+        .points
+        .iter()
+        .map(|p| (*p - s.points[0]).norm())
+        .fold(0., f64::max);
+    Surface::Spline(s, grid, scale)
 }
 
 #[cfg(test)]

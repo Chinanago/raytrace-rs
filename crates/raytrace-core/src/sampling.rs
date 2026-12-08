@@ -60,8 +60,10 @@ fn directions() -> [[u64; BITS]; DIMS] {
     result
 }
 
+#[derive(Clone)]
 pub(crate) struct Sobol {
-    directions: [[u64; BITS]; DIMS],
+    /// Transposed by bit index so `next()` reads 7 contiguous `u64`s in one cache line.
+    directions: [[u64; DIMS]; BITS],
     state: [u64; DIMS],
     shift: [u64; DIMS],
     index: u64,
@@ -70,20 +72,21 @@ pub(crate) struct Sobol {
 impl Sobol {
     pub(crate) fn new(seed: u64) -> Self {
         let mut rng = seed;
-        let mut directions = directions();
+        let mut raw = directions();
         let mut state = [0; DIMS];
         for dim in 0..DIMS {
             let rows: [u64; BITS] = std::array::from_fn(|row| {
                 let above_diagonal = if row == 0 { 0 } else { u64::MAX << (64 - row) };
                 (random_bits(&mut rng) & above_diagonal) | (1 << (63 - row))
             });
-            for value in &mut directions[dim] {
+            for value in &mut raw[dim] {
                 *value = rows.iter().enumerate().fold(0, |out, (row, mask)| {
                     out | (((*value & mask).count_ones() as u64 & 1) << (63 - row))
                 });
             }
             state[dim] = random_bits(&mut rng) & (u64::MAX << (64 - BITS));
         }
+        let directions = std::array::from_fn(|bit| std::array::from_fn(|dim| raw[dim][bit]));
         Self {
             directions,
             state,
@@ -100,8 +103,9 @@ impl Sobol {
         let gray = index ^ (index >> 1);
         for b in 0..BITS {
             if gray & (1 << b) != 0 {
-                for d in 0..DIMS {
-                    self.state[d] ^= self.directions[d][b];
+                let row = &self.directions[b];
+                for (state, &dir) in self.state.iter_mut().zip(row) {
+                    *state ^= dir;
                 }
             }
         }
@@ -118,29 +122,66 @@ impl Sobol {
         self.index += 1;
         if self.index < 1 << BITS {
             let column = self.index.trailing_zeros() as usize;
-            for d in 0..DIMS {
-                self.state[d] ^= self.directions[d][column];
+            let row = &self.directions[column];
+            for (state, &dir) in self.state.iter_mut().zip(row) {
+                *state ^= dir;
             }
         }
         Ok(point)
     }
 }
 
+/// Precomputed truncated Gaussian quantile parameters to avoid repeated `erf` per ray.
+#[derive(Clone, Copy)]
+pub(crate) struct TruncatedGaussian {
+    sigma: f64,
+    half_width: f64,
+    a: f64,
+    half_mass: f64,
+}
+impl TruncatedGaussian {
+    pub(crate) fn new(sigma: f64, half_width: f64) -> Self {
+        if sigma == 0.0 || half_width == 0.0 {
+            return Self {
+                sigma,
+                half_width,
+                a: 0.0,
+                half_mass: 0.0,
+            };
+        }
+        let a = half_width / sigma;
+        let half_mass = if a < 1e-3 {
+            0.0
+        } else {
+            0.5 * libm::erf(a / std::f64::consts::SQRT_2)
+        };
+        Self {
+            sigma,
+            half_width,
+            a,
+            half_mass,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn quantile(&self, u: f64) -> f64 {
+        if self.sigma == 0.0 || self.half_width == 0.0 {
+            return 0.0;
+        }
+        let signed = 2.0 * u - 1.0;
+        if self.a < 1e-3 {
+            return self.half_width * (signed + self.a * self.a * (signed.powi(3) - signed) / 6.0);
+        }
+        let tail = 0.5 - signed.abs() * self.half_mass;
+        let value = -normal_quantile_lower(tail) * self.sigma * signed.signum();
+        value.clamp(-self.half_width, self.half_width)
+    }
+}
+
 /// Inverse-CDF sampling of a centred Gaussian truncated to [-half_width, half_width].
+#[cfg(test)]
 pub(crate) fn gaussian_quantile(u: f64, sigma: f64, half_width: f64) -> f64 {
-    if sigma == 0.0 || half_width == 0.0 {
-        return 0.0;
-    }
-    let a = half_width / sigma;
-    let signed = 2.0 * u - 1.0;
-    if a < 1e-3 {
-        // Invert the central CDF series without subtracting nearly equal tail probabilities.
-        return half_width * (signed + a * a * (signed.powi(3) - signed) / 6.0);
-    }
-    let half_mass = 0.5 * libm::erf(a / std::f64::consts::SQRT_2);
-    let tail = 0.5 - signed.abs() * half_mass;
-    let value = -normal_quantile_lower(tail) * sigma * signed.signum();
-    value.clamp(-half_width, half_width)
+    TruncatedGaussian::new(sigma, half_width).quantile(u)
 }
 
 fn normal_quantile_lower(p: f64) -> f64 {
